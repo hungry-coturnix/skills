@@ -4,6 +4,7 @@ import re
 import math
 import json
 import hashlib
+import time
 import tempfile
 import argparse
 import subprocess
@@ -66,6 +67,180 @@ def _import_geo_tools():
         return None
 
 
+def _is_us_dst_local(dt):
+    """Returns True if naive local datetime dt falls within US Daylight Saving Time
+    (2nd Sunday in March at 02:00 through 1st Sunday in November at 02:00)."""
+    if dt is None or dt.month < 3 or dt.month > 11:
+        return False
+    if 4 <= dt.month <= 10:
+        return True
+    first_weekday = datetime(dt.year, dt.month, 1).weekday()
+    first_sunday = 1 + ((6 - first_weekday) % 7)
+    if dt.month == 3:
+        second_sunday = first_sunday + 7
+        return (dt.day > second_sunday) or (dt.day == second_sunday and dt.hour >= 2)
+    else:  # dt.month == 11
+        return (dt.day < first_sunday) or (dt.day == first_sunday and dt.hour < 2)
+
+
+def _get_us_tz_info_local(lat, lon, dt):
+    """Returns (tz_offset_hours, tz_abbrev) for US coordinates and naive local datetime dt."""
+    gt = _import_geo_tools()
+    if gt is not None and hasattr(gt, "get_us_tz_info"):
+        try:
+            return gt.get_us_tz_info(lat, lon, dt)
+        except Exception:
+            pass
+    if lon is None:
+        is_dst = _is_us_dst_local(dt)
+        return (-7.0, "PDT") if is_dst else (-8.0, "PST")
+    lon_f = float(lon)
+    lat_f = float(lat) if lat is not None else 40.0
+    if lon_f < -150.0:
+        return -10.0, "HST"
+    if lon_f < -130.0:
+        is_dst = _is_us_dst_local(dt)
+        return (-8.0, "AKDT") if is_dst else (-9.0, "AKST")
+    if lon_f < -114.0:
+        is_dst = _is_us_dst_local(dt)
+        return (-7.0, "PDT") if is_dst else (-8.0, "PST")
+    if lon_f < -104.0:
+        if 31.33 <= lat_f <= 37.00 and -114.82 <= lon_f <= -109.04:
+            return -7.0, "MST"
+        is_dst = _is_us_dst_local(dt)
+        return (-6.0, "MDT") if is_dst else (-7.0, "MST")
+    if lon_f < -85.0:
+        is_dst = _is_us_dst_local(dt)
+        return (-5.0, "CDT") if is_dst else (-6.0, "CST")
+    is_dst = _is_us_dst_local(dt)
+    return (-4.0, "EDT") if is_dst else (-5.0, "EST")
+
+
+def _to_float_rational(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if hasattr(val, "numerator") and hasattr(val, "denominator"):
+        return float(val.numerator) / float(val.denominator) if val.denominator else 0.0
+    if isinstance(val, (tuple, list)) and len(val) == 2 and all(isinstance(x, (int, float)) for x in val):
+        return float(val[0]) / float(val[1]) if val[1] else 0.0
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _dms_tuple_to_deg(dms_val, ref_val):
+    if not isinstance(dms_val, (tuple, list)) or len(dms_val) < 3:
+        return _to_float_rational(dms_val)
+    d = _to_float_rational(dms_val[0]) or 0.0
+    m = _to_float_rational(dms_val[1]) or 0.0
+    s = _to_float_rational(dms_val[2]) or 0.0
+    deg = d + (m / 60.0) + (s / 3600.0)
+    ref_s = str(ref_val or "").strip().upper()
+    if ref_s.startswith(("S", "W")):
+        deg = -abs(deg)
+    return deg
+
+
+def _extract_exif_pil_fallback(paths):
+    """Pure-Python PIL EXIF fallback when exiftool.exe fails (e.g. WinError 623 in sandbox) or is unavailable."""
+    try:
+        from PIL import Image, ExifTags
+    except ImportError:
+        return []
+
+    results = []
+    for p in paths:
+        try:
+            with Image.open(p) as img:
+                w, h = img.size
+                raw_exif = img._getexif() or {}
+        except Exception:
+            continue
+
+        tag_map = {}
+        gps_map = {}
+        for k, v in raw_exif.items():
+            tname = ExifTags.TAGS.get(k, k)
+            if tname == "GPSInfo" and isinstance(v, dict):
+                for gk, gv in v.items():
+                    gps_map[ExifTags.GPSTAGS.get(gk, gk)] = gv
+            else:
+                tag_map[tname] = v
+
+        entry = {
+            "SourceFile": os.path.abspath(p).replace("\\", "/"),
+            "ImageWidth": w,
+            "ImageHeight": h,
+        }
+
+        dt_raw = tag_map.get("DateTimeOriginal") or tag_map.get("DateTimeDigitized") or tag_map.get("DateTime")
+        if dt_raw:
+            dt_s = str(dt_raw).strip().rstrip("\x00")
+            if len(dt_s) >= 10 and dt_s[4] == ":" and dt_s[7] == ":":
+                dt_s = f"{dt_s[:4]}-{dt_s[5:7]}-{dt_s[8:]}"
+            entry["DateTimeOriginal"] = dt_s
+
+        lat_ref = gps_map.get("GPSLatitudeRef")
+        lon_ref = gps_map.get("GPSLongitudeRef")
+        if isinstance(lat_ref, bytes):
+            lat_ref = lat_ref.decode("ascii", errors="ignore").strip("\x00")
+        if isinstance(lon_ref, bytes):
+            lon_ref = lon_ref.decode("ascii", errors="ignore").strip("\x00")
+        lat_deg = _dms_tuple_to_deg(gps_map.get("GPSLatitude"), lat_ref)
+        lon_deg = _dms_tuple_to_deg(gps_map.get("GPSLongitude"), lon_ref)
+        if lat_deg is not None and lon_deg is not None:
+            entry["GPSLatitude"] = lat_deg
+            entry["GPSLatitudeRef"] = "North" if lat_deg >= 0 else "South"
+            entry["GPSLongitude"] = lon_deg
+            entry["GPSLongitudeRef"] = "East" if lon_deg >= 0 else "West"
+
+        alt_val = _to_float_rational(gps_map.get("GPSAltitude"))
+        if alt_val is not None:
+            alt_ref = gps_map.get("GPSAltitudeRef")
+            if alt_ref in (1, b"\x01", "1"):
+                alt_val = -abs(alt_val)
+            entry["GPSAltitude"] = alt_val
+
+        fl = _to_float_rational(tag_map.get("FocalLength"))
+        if fl is not None:
+            entry["FocalLength"] = fl
+        fl35 = _to_float_rational(tag_map.get("FocalLengthIn35mmFilm") or tag_map.get("FocalLengthIn35mmFormat"))
+        if fl35 is not None:
+            entry["FocalLengthIn35mmFormat"] = fl35
+
+        exp = _to_float_rational(tag_map.get("ExposureTime"))
+        if exp is not None and exp > 0:
+            entry["ExposureTime"] = f"1/{int(round(1.0 / exp))}" if exp < 0.25 else str(round(exp, 4))
+
+        fn = _to_float_rational(tag_map.get("FNumber"))
+        if fn is not None:
+            entry["FNumber"] = fn
+
+        iso_val = tag_map.get("ISOSpeedRatings") or tag_map.get("RecommendedExposureIndex") or tag_map.get("ISO")
+        if isinstance(iso_val, (tuple, list)) and iso_val:
+            iso_val = iso_val[0]
+        if iso_val is not None:
+            try:
+                entry["ISO"] = int(iso_val)
+            except (ValueError, TypeError):
+                pass
+
+        for src_key, dst_key in (("Model", "Model"), ("LensModel", "LensModel")):
+            sval = tag_map.get(src_key)
+            if sval is not None:
+                if isinstance(sval, bytes):
+                    sval = sval.decode("utf-8", errors="ignore")
+                sval = str(sval).strip().rstrip("\x00")
+                if sval:
+                    entry[dst_key] = sval
+
+        results.append(entry)
+    return results
+
+
 def get_exif_batch(paths, cache_dir_key=None):
     """
     Extracts metadata for one or more photo paths in a single ExifTool invocation,
@@ -110,7 +285,10 @@ def get_exif_batch(paths, cache_dir_key=None):
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
         data = json.loads(proc.stdout)
-        if data and isinstance(data, list):
+        if data and isinstance(data, list) and any(
+            isinstance(d, dict) and (d.get("DateTimeOriginal") or d.get("GPSLatitude") is not None or d.get("Model") or d.get("ImageWidth"))
+            for d in data
+        ):
             if cache_path:
                 try:
                     tmp_path = f"{cache_path}.tmp.{os.getpid()}"
@@ -121,7 +299,19 @@ def get_exif_batch(paths, cache_dir_key=None):
                     pass
             return data
     except Exception as e:
-        sys.stderr.write(f"ExifTool extraction failed: {e}\n")
+        sys.stderr.write(f"ExifTool extraction failed, falling back to PIL: {e}\n")
+
+    pil_data = _extract_exif_pil_fallback(paths)
+    if pil_data:
+        if cache_path:
+            try:
+                tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+                with open(tmp_path, "w", encoding="utf-8") as cf:
+                    json.dump(pil_data, cf)
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                pass
+        return pil_data
     return []
 
 
@@ -256,17 +446,20 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
         try:
             with open(cache_path, "r", encoding="utf-8") as cf:
                 cached = json.load(cf)
-            if isinstance(cached, dict) and (cached.get("county") or cached.get("state") or cached.get("federal_lands")):
+            if isinstance(cached, dict) and cached.get("county") and cached.get("state"):
                 return _normalize_admin_result(cached, lat, lon)
         except Exception:
             pass
 
     # Delegate to geo_tools.query_admin_boundaries first if available
     gt = _import_geo_tools()
+    gt_res = None
+    gt_attempted = False
     if gt is not None and hasattr(gt, "query_admin_boundaries"):
+        gt_attempted = True
         try:
             gt_res = gt.query_admin_boundaries(lat, lon, timeout=timeout)
-            if isinstance(gt_res, dict) and (gt_res.get("county") or gt_res.get("state") or gt_res.get("federal_lands") or gt_res.get("national_park") or gt_res.get("wilderness")):
+            if isinstance(gt_res, dict) and gt_res.get("county") and gt_res.get("state"):
                 norm_res = _normalize_admin_result(gt_res, lat, lon)
                 try:
                     tmp_p = f"{cache_path}.tmp.{os.getpid()}"
@@ -277,7 +470,7 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
                     pass
                 return norm_res
         except Exception:
-            pass
+            gt_res = None
 
     http_timeout = max(1.0, min(float(timeout), 2.8))
 
@@ -315,29 +508,34 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
         with urllib.request.urlopen(req, timeout=http_timeout) as resp:
             return json.loads(resp.read().decode("utf-8")).get("features", [])
 
+    state = gt_res.get("state") if isinstance(gt_res, dict) else None
+    county = gt_res.get("county") if isinstance(gt_res, dict) else None
+    national_park = gt_res.get("national_park") if isinstance(gt_res, dict) else None
+    wilderness = gt_res.get("wilderness") if isinstance(gt_res, dict) else None
+    national_forest = gt_res.get("national_forest") if isinstance(gt_res, dict) else None
+    federal_lands = list(gt_res.get("federal_lands") or []) if isinstance(gt_res, dict) else []
+
     gov_results = []
     tiger_features = []
-    pool = ThreadPoolExecutor(max_workers=2)
-    try:
-        fut_gov = pool.submit(fetch_usgs_govunits)
-        fut_tiger = pool.submit(fetch_census_tigerweb)
+    need_gov = not gt_attempted
+    need_tiger = not (county and state)
+    if need_gov or need_tiger:
+        pool = ThreadPoolExecutor(max_workers=2)
         try:
-            gov_results = fut_gov.result(timeout=timeout)
-        except Exception:
-            gov_results = []
-        try:
-            tiger_features = fut_tiger.result(timeout=max(0.2, timeout - 0.5))
-        except Exception:
-            tiger_features = []
-    finally:
-        pool.shutdown(wait=False)
-
-    state = None
-    county = None
-    national_park = None
-    wilderness = None
-    national_forest = None
-    federal_lands = []
+            fut_gov = pool.submit(fetch_usgs_govunits) if need_gov else None
+            fut_tiger = pool.submit(fetch_census_tigerweb) if need_tiger else None
+            if fut_gov is not None:
+                try:
+                    gov_results = fut_gov.result(timeout=timeout)
+                except Exception:
+                    gov_results = []
+            if fut_tiger is not None:
+                try:
+                    tiger_features = fut_tiger.result(timeout=max(0.5, timeout - 0.5) if need_gov else timeout)
+                except Exception:
+                    tiger_features = []
+        finally:
+            pool.shutdown(wait=False)
 
     for r in gov_results:
         lid = r.get("layerId")
@@ -945,11 +1143,54 @@ def main():
     ground_elev_ft, ground_elev_m = None, None
     dem = None
     admin_boundaries = None
+    nearby_for_benchmarks = None
     if raw_lat is not None and raw_lon is not None:
         _import_geo_tools()
-        dem = get_dem_patch_for_coords(raw_lat, raw_lon, radius_km=22.0)
-        ground_elev_ft, ground_elev_m = query_usgs_elevation(raw_lat, raw_lon, dem=dem)
-        admin_boundaries = query_admin_boundaries(raw_lat, raw_lon, timeout=3.0)
+
+        def _task_dem_and_elev():
+            d_patch = get_dem_patch_for_coords(raw_lat, raw_lon, radius_km=22.0)
+            g_ft, g_m = query_usgs_elevation(raw_lat, raw_lon, dem=d_patch)
+            return d_patch, g_ft, g_m
+
+        def _task_admin():
+            return query_admin_boundaries(raw_lat, raw_lon, timeout=3.0)
+
+        def _task_nearby():
+            if not args.ref_elev_ft:
+                return None
+            gt_mod = _import_geo_tools()
+            if gt_mod is not None and hasattr(gt_mod, "find_nearby_features"):
+                try:
+                    return gt_mod.find_nearby_features(raw_lat, raw_lon, radius_km=25.0, named_only=True)
+                except TypeError:
+                    return gt_mod.find_nearby_features(raw_lat, raw_lon, radius_km=25.0)
+            return None
+
+        t0_parallel = time.monotonic()
+        pool_main = ThreadPoolExecutor(max_workers=3)
+        try:
+            fut_dem = pool_main.submit(_task_dem_and_elev)
+            fut_adm = pool_main.submit(_task_admin)
+            fut_nby = pool_main.submit(_task_nearby) if args.ref_elev_ft else None
+
+            try:
+                rem = max(0.2, 7.5 - (time.monotonic() - t0_parallel))
+                dem, ground_elev_ft, ground_elev_m = fut_dem.result(timeout=rem)
+            except Exception:
+                pass
+            try:
+                rem = max(0.2, 7.5 - (time.monotonic() - t0_parallel))
+                admin_boundaries = fut_adm.result(timeout=rem)
+            except Exception:
+                admin_boundaries = None
+            if fut_nby is not None:
+                try:
+                    rem = max(0.2, 7.5 - (time.monotonic() - t0_parallel))
+                    nearby_for_benchmarks = fut_nby.result(timeout=rem)
+                except Exception:
+                    nearby_for_benchmarks = None
+        finally:
+            pool_main.shutdown(wait=False)
 
     chosen_ft = ground_elev_ft if ground_elev_ft is not None else exif_alt_ft
     chosen_m = ground_elev_m if ground_elev_m is not None else exif_alt_m
@@ -958,14 +1199,6 @@ def main():
 
     elevation_deltas = {}
     benchmark_warnings = {}
-    nearby_for_benchmarks = None
-    if args.ref_elev_ft and raw_lat is not None and raw_lon is not None:
-        try:
-            gt = _import_geo_tools()
-            if gt is not None and hasattr(gt, "find_nearby_features"):
-                nearby_for_benchmarks = gt.find_nearby_features(raw_lat, raw_lon, radius_km=25.0)
-        except Exception:
-            nearby_for_benchmarks = None
 
     if args.ref_elev_ft:
         for ref_item in args.ref_elev_ft:
@@ -985,12 +1218,11 @@ def main():
 
                 if nearby_for_benchmarks and label and label.lower() not in ("reference", "trailhead", "start", "end", "camp", "high point"):
                     lbl_low = label.lower()
-                    matched_feat = None
-                    for nf in nearby_for_benchmarks:
-                        nf_name = str(nf.get("name") or "").strip()
-                        if nf_name.lower() == lbl_low and nf.get("elevation_ft") is not None:
-                            matched_feat = nf
-                            break
+                    matches = [
+                        nf for nf in nearby_for_benchmarks
+                        if str(nf.get("name") or "").strip().lower() == lbl_low and nf.get("elevation_ft") is not None
+                    ]
+                    matched_feat = min(matches, key=lambda nf: abs(float(nf["elevation_ft"]) - ref_ft_round)) if matches else None
                     if matched_feat is not None:
                         dem_ft = int(round(float(matched_feat["elevation_ft"])))
                         dem_m = int(round(dem_ft * 0.3048))
@@ -1020,9 +1252,19 @@ def main():
 
     missing_gps_guidance = build_missing_gps_guidance(lat, lon, prev_photo, next_photo)
 
+    dt_obj = _parse_exif_dt(date_time)
+    if dt_obj is not None:
+        _, tz_abbrev = _get_us_tz_info_local(raw_lat, raw_lon, dt_obj)
+        date_time_formatted = f"{dt_obj.strftime('%B')} {dt_obj.day}, {dt_obj.year} at {dt_obj.strftime('%H:%M:%S')} {tz_abbrev}"
+    else:
+        tz_abbrev = None
+        date_time_formatted = "[Not available in EXIF]"
+
     result = {
         "photo_path": photo_path,
         "date_time": date_time,
+        "date_time_formatted": date_time_formatted,
+        "tz_abbrev": tz_abbrev,
         "gps_dms": gps_dms,
         "lat": lat,
         "lon": lon,

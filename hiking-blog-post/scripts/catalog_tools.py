@@ -9,11 +9,11 @@ Provides four subcommands:
      idempotently inserts or updates the matching entry in `<date>/catalog.md` in chronological
      photo order without loading `catalog.md` into the LLM context window.
 
-  2. `placements <date_dir> [--json] [--out-file <path>]`:
+  2. `placements <date_dir> [--json] [--full] [--out-file <path>] [--offset <int>] [--limit <int>]`:
      Parses `<date_dir>/catalog.md` and outputs a compact one-line-per-photo summary of
-     `Date & Time`, `Elevation`, `Location`, `Suggested Draft Placement`, and `Suggested Caption`
-     for Phase 4 synthesis:
-     `[idx] <photo_name> (<time_short>, <elev_short>) | Location: <location> | Placement: <placement> | Caption: <caption>`
+     `Date & Time`, `Elevation`, `Location`, `Features`, `Suggested Draft Placement`, and
+     verbatim `Suggested Caption` for Phase 4 synthesis:
+     `[idx] <photo_name> (<time_short>, <elev_short>) | Location: <location> | Features: <features> | Placement: <placement> | Caption: <caption>`
 
   3. `status <date_dir>`:
      Reports lightweight cataloging progress (`cataloged_photos`, `last_cataloged_photo`,
@@ -68,9 +68,14 @@ SINGLE_FT_RE = re.compile(
     r"(?!\s*/\s*~?\s*[+-]?\s*[\d,]+(?:\.\d+)?(?:\s*(?:[–-]|to|and)\s*~?\s*[+-]?\s*[\d,]+(?:\.\d+)?)?\s*m\b)"
 )
 
+_MEAS_UNITS = (
+    r"(?:ft|m|mi|km|in|cm|mm|miles|feet|meters|millimeters|"
+    r"deg|degrees|s|sec|seconds|ms|min|minutes|hr|hrs|hours|"
+    r"acres|acre|ha|hectares|°F|°C)"
+)
 BACKTICK_MEASUREMENT_RE = re.compile(
-    r"`((?:Peak\s+)?[~<>+-]?\s*\d[\d,.]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,.]*)*\s*(?:ft|m|mi|km|in|cm|miles|feet|meters|°F|°C)\b"
-    r"(?:\s*(?:/|to|and|[–-])\s*[~<>+-]?\s*\d[\d,.]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,.]*)*\s*(?:ft|m|mi|km|in|cm|miles|feet|meters|°F|°C)\b)*)`"
+    rf"`((?:Peak\s+)?[~<>+-]?\s*\d[\d,./]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,./]*)*\s*{_MEAS_UNITS}\b"
+    rf"(?:\s*(?:/|to|and|[–-])\s*[~<>+-]?\s*\d[\d,./]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,./]*)*\s*{_MEAS_UNITS}\b)*)`"
 )
 
 LEAKED_IMAGE_COORD_RE = re.compile(
@@ -79,7 +84,14 @@ LEAKED_IMAGE_COORD_RE = re.compile(
 )
 
 MULTI_ELEV_HEADER_RE = re.compile(
-    r"(?m)^\s*-\s+\*\*[^*\n]*\b\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b[^*\n]*\b\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b[^*\n]*\*\*\s*:"
+    r"(?m)^\s*-\s+\*\*[^*\n]*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b[^*\n]*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b[^*\n]*\*\*\s*:"
+)
+
+_DUAL_ELEV_SPAN_RE = re.compile(
+    r"(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b"
+)
+_PAREN_DUAL_ELEV_RE = re.compile(
+    r"\s*\(\s*(?:~?\s*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m)\s*\)"
 )
 
 CAPTION_TRAILING_PERIOD_DMS_RE = re.compile(
@@ -135,6 +147,76 @@ def strip_outer_fences_and_dividers(raw_text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _normalize_multi_elev_headers(full_entry: str) -> str:
+    """
+    Ensures each bold feature header `- **...**:` under `### Identified Natural Features`
+    contains at most one dual-unit elevation by keeping the first dual-unit elevation in
+    the bold header and stripping subsequent parenthetical or inline secondary dual-unit
+    elevations (re-inserting any stripped `(X,XXX ft / Y,YYY m)` after the first matching
+    landmark name in the sub-bullets below if that elevation does not already appear).
+    """
+    lines = full_entry.splitlines()
+    in_nat_features = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^###\s+", line):
+            in_nat_features = "identified natural features" in line.lower()
+            i += 1
+            continue
+        if in_nat_features and MULTI_ELEV_HEADER_RE.match(line):
+            m_hdr = re.match(r"^(\s*-\s+\*\*)([^*]+?)(\*\*\s*:.*)$", line)
+            if m_hdr:
+                prefix, inner, suffix = m_hdr.group(1), m_hdr.group(2), m_hdr.group(3)
+                elev_matches = list(_DUAL_ELEV_SPAN_RE.finditer(inner))
+                if len(elev_matches) >= 2:
+                    # Collect sub-bullet lines belonging to this feature block
+                    j = i + 1
+                    while j < len(lines) and not re.match(r"^(?:###\s+|\s*-\s+\*\*)", lines[j]):
+                        j += 1
+                    sub_block = "\n".join(lines[i + 1 : j])
+
+                    # Strip 2nd+ dual-unit elevations from inner header text
+                    first_end = elev_matches[0].end()
+                    head_part = inner[:first_end]
+                    tail_part = inner[first_end:]
+                    # Find any LandmarkName (X,XXX ft / Y,YYY m) in tail_part to preserve in sub_block if missing
+                    for m_extra in re.finditer(
+                        r"([A-Z][A-Za-z0-9'’\s.-]{1,40}?)\s*(?:\(\s*)?(~?\s*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m)(?:\s*\))?",
+                        tail_part,
+                    ):
+                        lm_name = m_extra.group(1).strip(" ,;–—&-")
+                        lm_elev = m_extra.group(2).strip()
+                        if lm_elev not in sub_block and lm_name and lm_name in sub_block:
+                            sub_block = re.sub(
+                                rf"\b({re.escape(lm_name)})\b(?!\s*\()",
+                                rf"\1 ({lm_elev})",
+                                sub_block,
+                                count=1,
+                            )
+                    cleaned_tail = _PAREN_DUAL_ELEV_RE.sub("", tail_part)
+                    if _DUAL_ELEV_SPAN_RE.search(cleaned_tail):
+                        cleaned_tail = re.sub(
+                            r"\s*(?:[–—-]|to|;|,)\s*(?:[^(),;–—&-]*?\s+)?~?\s*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b",
+                            "",
+                            cleaned_tail,
+                        )
+                        cleaned_tail = re.sub(
+                            r"\s*~?\s*(?<![\d,])\d[\d,]*(?:\.\d+)?\s*ft\s*/\s*~?\s*\d[\d,]*(?:\.\d+)?\s*m\b",
+                            "",
+                            cleaned_tail,
+                        )
+                        cleaned_tail = re.sub(r"\(\s*\)", "", cleaned_tail)
+                    cleaned_tail = re.sub(r"\s{2,}", " ", cleaned_tail)
+                    cleaned_tail = re.sub(r"\s+([),;:])", r"\1", cleaned_tail)
+                    cleaned_tail = cleaned_tail.rstrip(" ,;–—&-")
+                    lines[i] = f"{prefix}{head_part}{cleaned_tail}{suffix}"
+                    if j > i + 1:
+                        lines[i + 1 : j] = sub_block.splitlines()
+        i += 1
+    return "\n".join(lines)
+
+
 def normalize_entry_block(raw_text: str) -> Tuple[str, str]:
     r"""
     Validates that `raw_text` contains a `### Photo: <filename>` header, strips any
@@ -158,13 +240,15 @@ def normalize_entry_block(raw_text: str) -> Tuple[str, str]:
     full_entry = strip_outer_fences_and_dividers(normalized_header + body_after_header)
 
     # Auto-normalize forbidden em-dashes, measurement backticks, malformed bold spacing,
-    # missing space after nested bullet hyphens, and trailing periods after DMS GPS coordinates
+    # missing space after nested bullet hyphens, trailing periods after DMS GPS coordinates,
+    # and multi-elevation bold feature headers
     full_entry = re.sub(r"[ \t]*—[ \t]*", " – ", full_entry)
     full_entry = BACKTICK_MEASUREMENT_RE.sub(r"\1", full_entry)
     full_entry = re.sub(r"(?<=\s)\*\*[ \t]+([^\n*]+?)\*\*", r"**\1**", full_entry)
     full_entry = re.sub(r"(?m)^([ \t]*)-(?=\*\*|[A-Za-z~\"'])", r"\1- ", full_entry)
     full_entry = CAPTION_TRAILING_PERIOD_DMS_RE.sub(r"\1. \2", full_entry)
     full_entry = CAPTION_DUP_PERIOD_DMS_RE.sub(r"\1", full_entry)
+    full_entry = _normalize_multi_elev_headers(full_entry)
 
     return filename, full_entry
 
@@ -571,12 +655,14 @@ def _compact_placement_summary(sec_lines: List[str]) -> str:
 
 def extract_entry_summary_fields(entry_text: str) -> Dict[str, str]:
     """
-    Extracts single-line `time_short`, `elev_short`, `location`, `placement`,
-    and `caption` fields from a normalized catalog entry block for Phase 4 synthesis (`placements`).
+    Extracts single-line `time_short`, `elev_short`, `location`, `features`,
+    `placement`, and `caption` fields from a normalized catalog entry block
+    for Phase 4 synthesis (`placements`).
     """
     time_short = ""
     elev_short = ""
     location = ""
+    features_list: List[str] = []
     placement = ""
     caption = ""
 
@@ -614,7 +700,12 @@ def extract_entry_summary_fields(entry_text: str) -> Dict[str, str]:
         if not lines:
             continue
         sec_title = lines[0].strip().lower()
-        if "suggested draft placement" in sec_title:
+        if "identified natural features" in sec_title or "identified fauna" in sec_title:
+            for m_hdr in re.finditer(r"(?m)^\s*-\s*\*\*([^\n:]+?)\*\*\s*:", "\n".join(lines[1:])):
+                hdr_str = re.sub(r"\s+", " ", m_hdr.group(1)).strip()
+                if hdr_str and hdr_str.lower() not in ("none", "n/a", "none visible", "none identified"):
+                    features_list.append(hdr_str)
+        elif "suggested draft placement" in sec_title:
             placement = _compact_placement_summary(lines[1:])
         elif "suggested caption" in sec_title:
             caption = re.sub(r"\s+", " ", "\n".join(lines[1:])).strip()
@@ -623,6 +714,7 @@ def extract_entry_summary_fields(entry_text: str) -> Dict[str, str]:
         "time_short": time_short,
         "elev_short": elev_short,
         "location": location,
+        "features": "; ".join(features_list),
         "placement": placement,
         "caption": caption,
     }
@@ -716,6 +808,8 @@ def cmd_upsert(args: argparse.Namespace) -> None:
 
 
 def _compact_location_for_stdout(loc: str, max_len: int = 45) -> str:
+    if max_len <= 0:
+        return ""
     short = re.split(
         r",\s*(?:[^,]*?\b(?:Wilderness|National\s+Park|National\s+Forest|State\s+Park|County)\b)",
         loc,
@@ -727,11 +821,24 @@ def _compact_location_for_stdout(loc: str, max_len: int = 45) -> str:
     return short
 
 
-def _compact_placement_for_stdout(place: str, max_target_len: int = 115) -> str:
+def _compact_features_for_stdout(feat: str, max_len: int = 110) -> str:
+    if max_len <= 0 or not feat:
+        return ""
+    if len(feat) > max_len:
+        return feat[: max_len - 3].rstrip() + "..."
+    return feat
+
+
+def _compact_placement_for_stdout(
+    place: str, max_target_len: int = 115, max_disc_len: int = 180
+) -> str:
     disc_marker = " [DISCREPANCY: "
     if disc_marker in place:
         target_part, disc_part = place.split(disc_marker, 1)
-        disc_suffix = disc_marker + disc_part
+        disc_inner = disc_part[:-1] if disc_part.endswith("]") else disc_part
+        if max_disc_len > 0 and len(disc_inner) > max_disc_len:
+            disc_inner = disc_inner[: max_disc_len - 3].rstrip() + "..."
+        disc_suffix = f"{disc_marker}{disc_inner}]" if max_disc_len > 0 else ""
     else:
         target_part = place
         disc_suffix = ""
@@ -746,7 +853,9 @@ def _compact_placement_for_stdout(place: str, max_target_len: int = 115) -> str:
     return f"{target_part}{disc_suffix}".strip()
 
 
-def _compact_caption_for_stdout(cap: str, max_body_len: int = 42) -> str:
+def _compact_caption_for_stdout(cap: str, max_body_len: Optional[int] = None) -> str:
+    if max_body_len is None:
+        return cap.strip()
     m_dms = re.search(r"(\(\d+\s*°[^()]+\))\s*\.?\s*$", cap)
     dms_str = m_dms.group(1) if m_dms else ""
     body = cap[: m_dms.start()].strip() if m_dms else cap.strip()
@@ -758,7 +867,7 @@ def _compact_caption_for_stdout(cap: str, max_body_len: int = 42) -> str:
 
 
 def cmd_placements(args: argparse.Namespace) -> None:
-    _, catalog_path = _resolve_date_dir_and_catalog(args.date_dir)
+    date_dir, catalog_path = _resolve_date_dir_and_catalog(args.date_dir)
     if not catalog_path.exists():
         print(
             json.dumps({
@@ -770,29 +879,47 @@ def cmd_placements(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     _, parsed_entries = parse_catalog_file(catalog_path)
-    items: List[Dict[str, Any]] = []
-    full_lines_out: List[str] = []
+    all_items: List[Dict[str, Any]] = []
+    full_lines_all: List[str] = []
     for idx, (fn, norm_text, _) in enumerate(parsed_entries, 1):
         fields = extract_entry_summary_fields(norm_text)
         time_short = fields["time_short"]
         elev_short = fields["elev_short"]
         loc = fields["location"]
+        feat = fields["features"]
         place = fields["placement"]
         cap = fields["caption"]
-        items.append({
+        all_items.append({
             "index": idx,
             "photo": fn,
             "time": time_short,
             "elevation": elev_short,
             "location": loc,
+            "features": feat,
             "placement": place,
             "caption": cap,
         })
         meta_parts = [p for p in (time_short, elev_short) if p]
         meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-        full_lines_out.append(
-            f"[{idx}] {fn}{meta_str} | Location: {loc} | Placement: {place} | Caption: {cap}"
+        full_lines_all.append(
+            f"[{idx}] {fn}{meta_str} | Location: {loc} | Features: {feat} | Placement: {place} | Caption: {cap}"
         )
+
+    full_all_str = (
+        json.dumps(all_items, ensure_ascii=False, indent=2)
+        if getattr(args, "json", False)
+        else "\n".join(full_lines_all)
+    )
+
+    # Apply optional --offset and --limit slicing for stdout / --out-file
+    offset = max(0, int(getattr(args, "offset", 0) or 0))
+    limit = getattr(args, "limit", None)
+    if limit is not None and int(limit) >= 0:
+        items = all_items[offset : offset + int(limit)]
+        full_lines_out = full_lines_all[offset : offset + int(limit)]
+    else:
+        items = all_items[offset:]
+        full_lines_out = full_lines_all[offset:]
 
     full_output_str = (
         json.dumps(items, ensure_ascii=False, indent=2)
@@ -804,26 +931,42 @@ def cmd_placements(args: argparse.Namespace) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(full_output_str + "\n", encoding="utf-8", newline="\n")
 
+    if len(all_items) > 22 or len(full_all_str.encode("utf-8")) > 9500:
+        auto_scratch_path = date_dir.resolve().parent / "scratch" / "placements_full.txt"
+        try:
+            auto_scratch_path.parent.mkdir(parents=True, exist_ok=True)
+            auto_scratch_path.write_text(full_all_str + "\n", encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+
     stdout_str = full_output_str
     if not getattr(args, "json", False) and not getattr(args, "full", False):
-        if len(stdout_str.encode("utf-8")) > 7400:
-            for loc_cap, pl_cap, cap_body_cap in (
-                (45, 115, 42),
-                (38, 95, 25),
-                (32, 80, 0),
+        if len(stdout_str.encode("utf-8")) > 9000:
+            for loc_cap, feat_cap, pl_cap, disc_cap in (
+                (45, 110, 115, 180),
+                (30, 80, 85, 150),
+                (20, 55, 65, 130),
+                (0, 40, 55, 120),
+                (0, 0, 48, 100),
             ):
                 compact_lines: List[str] = []
                 for it in items:
                     meta_parts = [p for p in (it["time"], it["elevation"]) if p]
                     meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
                     loc_s = _compact_location_for_stdout(it["location"], loc_cap)
-                    pl_s = _compact_placement_for_stdout(it["placement"], pl_cap)
-                    cap_s = _compact_caption_for_stdout(it["caption"], cap_body_cap)
-                    compact_lines.append(
-                        f"[{it['index']}] {it['photo']}{meta_str} | Location: {loc_s} | Placement: {pl_s} | Caption: {cap_s}"
-                    )
+                    feat_s = _compact_features_for_stdout(it["features"], feat_cap)
+                    pl_s = _compact_placement_for_stdout(it["placement"], pl_cap, disc_cap)
+                    cap_s = it["caption"]
+                    segs = [f"[{it['index']}] {it['photo']}{meta_str}"]
+                    if loc_cap > 0 and loc_s:
+                        segs.append(f"Location: {loc_s}")
+                    if feat_cap > 0 and feat_s:
+                        segs.append(f"Features: {feat_s}")
+                    segs.append(f"Placement: {pl_s}")
+                    segs.append(f"Caption: {cap_s}")
+                    compact_lines.append(" | ".join(segs))
                 stdout_str = "\n".join(compact_lines)
-                if len(stdout_str.encode("utf-8")) <= 7400:
+                if len(stdout_str.encode("utf-8")) <= 9000:
                     break
 
     print(stdout_str)
@@ -1061,12 +1204,14 @@ def main() -> None:
 
     p_place = subparsers.add_parser(
         "placements",
-        help="Output a compact summary of Location, Suggested Draft Placement, and Suggested Caption for Phase 4 synthesis.",
+        help="Output a compact summary of Location, Features, Suggested Draft Placement, and verbatim Suggested Caption for Phase 4 synthesis.",
     )
     p_place.add_argument("date_dir", help="Path to <date> directory (or <date>/catalog.md)")
     p_place.add_argument("--json", action="store_true", help="Output structured JSON instead of compact lines")
-    p_place.add_argument("--full", action="store_true", help="Output uncompacted Location, Placement, and Caption on stdout")
+    p_place.add_argument("--full", action="store_true", help="Output uncompacted Location, Features, Placement, and Caption on stdout")
     p_place.add_argument("--out-file", default=None, help="Optional file path to also save the full placements summary to disk")
+    p_place.add_argument("--offset", type=int, default=0, help="0-based photo index offset for slicing placements output")
+    p_place.add_argument("--limit", type=int, default=None, help="Maximum number of photo entries to return from --offset")
 
     p_status = subparsers.add_parser(
         "status",

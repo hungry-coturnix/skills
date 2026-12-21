@@ -396,19 +396,55 @@ def calibrate_azimuth(
     return out
 
 
-def estimate_tz_offset(lon, dt):
-    # US West Coast heuristics based on longitude
-    # Pacific: lon < -114.0 (PDT is -7, PST is -8)
-    # Mountain: -114.0 <= lon < -104.0 (MDT is -6, MST is -7)
-    is_dst = 3 <= dt.month <= 11
-    if lon < -114.0:
-        return -7.0 if is_dst else -8.0
-    elif lon < -104.0:
-        return -6.0 if is_dst else -7.0
-    elif lon < -85.0:
-        return -5.0 if is_dst else -6.0
-    else:
-        return -4.0 if is_dst else -5.0
+def _is_us_dst(dt):
+    """Returns True if naive local datetime dt falls within US Daylight Saving Time
+    (2nd Sunday in March at 02:00 through 1st Sunday in November at 02:00)."""
+    if dt is None or dt.month < 3 or dt.month > 11:
+        return False
+    if 4 <= dt.month <= 10:
+        return True
+    # Python weekday(): Monday=0 ... Sunday=6
+    # Day of month of first Sunday: 1 + ((6 - first_weekday) % 7)
+    first_weekday = datetime(dt.year, dt.month, 1).weekday()
+    first_sunday = 1 + ((6 - first_weekday) % 7)
+    if dt.month == 3:
+        second_sunday = first_sunday + 7
+        return (dt.day > second_sunday) or (dt.day == second_sunday and dt.hour >= 2)
+    else:  # dt.month == 11
+        return (dt.day < first_sunday) or (dt.day == first_sunday and dt.hour < 2)
+
+
+def get_us_tz_info(lat, lon, dt):
+    """Returns (tz_offset_hours, tz_abbrev) for US coordinates and naive local datetime dt."""
+    if lon is None:
+        is_dst = _is_us_dst(dt)
+        return (-7.0, "PDT") if is_dst else (-8.0, "PST")
+    lon_f = float(lon)
+    lat_f = float(lat) if lat is not None else 40.0
+    if lon_f < -150.0:
+        return -10.0, "HST"
+    if lon_f < -130.0:
+        is_dst = _is_us_dst(dt)
+        return (-8.0, "AKDT") if is_dst else (-9.0, "AKST")
+    if lon_f < -114.0:
+        is_dst = _is_us_dst(dt)
+        return (-7.0, "PDT") if is_dst else (-8.0, "PST")
+    if lon_f < -104.0:
+        # Arizona (except Navajo Nation in NE corner) does not observe DST
+        if 31.33 <= lat_f <= 37.00 and -114.82 <= lon_f <= -109.04:
+            return -7.0, "MST"
+        is_dst = _is_us_dst(dt)
+        return (-6.0, "MDT") if is_dst else (-7.0, "MST")
+    if lon_f < -85.0:
+        is_dst = _is_us_dst(dt)
+        return (-5.0, "CDT") if is_dst else (-6.0, "CST")
+    is_dst = _is_us_dst(dt)
+    return (-4.0, "EDT") if is_dst else (-5.0, "EST")
+
+
+def estimate_tz_offset(lon, dt, lat=None):
+    offset, _ = get_us_tz_info(lat, lon, dt)
+    return offset
 
 
 def _shadow_2d_direction_for_camera(shadow_azimuth, cam_az):
@@ -722,8 +758,9 @@ def calculate_solar_position(lat, lon, dt, tz_offset=None, center_az=None):
     topocentric lunar position/phase fields (lunar_*), 8-octant flat-ground 2D image-plane shadow lookup,
     and reverse clock-to-camera-bearing lookup.
     """
+    est_offset, tz_abbrev = get_us_tz_info(lat, lon, dt)
     if tz_offset is None:
-        tz_offset = estimate_tz_offset(lon, dt)
+        tz_offset = est_offset
 
     # Day of year
     day_of_year = dt.timetuple().tm_yday
@@ -820,6 +857,7 @@ def calculate_solar_position(lat, lon, dt, tz_offset=None, center_az=None):
         "lunar_phase_name": lunar_info["lunar_phase_name"],
         "is_moon_above_horizon": lunar_info["is_moon_above_horizon"],
         "tz_offset_hours": tz_offset,
+        "tz_abbrev": tz_abbrev,
         "flat_ground_2d_shadow_by_camera_octant": shadow_by_octant,
         "observed_2d_shadow_clock_to_camera_bearing": clock_to_bearing,
         "terrain_slope_caveat": (
@@ -940,15 +978,11 @@ def get_dem_patch(lat, lon, radius_km=25.0):
     if r_km <= 25.0:
         eff_radius_km = 32.0
         grid_size = 1100
-        req_timeout = 9.0
-    elif r_km <= 43.0:
-        eff_radius_km = 48.0
-        grid_size = 1600
-        req_timeout = 12.0
+        req_timeout = 7.0
     else:
         eff_radius_km = 52.0
-        grid_size = 1650
-        req_timeout = 14.0
+        grid_size = 1600
+        req_timeout = 8.0
 
     d_deg = round(eff_radius_km / (111.0 * math.cos(math.radians(snap_lat))), 4)
     min_lat, max_lat = round(snap_lat - d_deg, 4), round(snap_lat + d_deg, 4)
@@ -967,7 +1001,7 @@ def get_dem_patch(lat, lon, radius_km=25.0):
     if not os.path.exists(tif_path):
         dem_lock_path = f"{tif_path}.lock"
         dem_lock_acquired = False
-        wait_deadline = time.monotonic() + 7.5
+        wait_deadline = time.monotonic() + 8.2
         while time.monotonic() < wait_deadline:
             if os.path.exists(tif_path):
                 break
@@ -977,7 +1011,7 @@ def get_dem_patch(lat, lon, radius_km=25.0):
                         lock_age = time.time() - os.path.getmtime(dem_lock_path)
                     except OSError:
                         lock_age = 0.0
-                    if lock_age >= 8.5:
+                    if lock_age >= 9.0:
                         try:
                             os.remove(dem_lock_path)
                         except OSError:
@@ -1047,6 +1081,41 @@ def get_dem_patch(lat, lon, radius_km=25.0):
     return None
 
 
+def _get_cached_dem_22_if_exists(lat, lon):
+    """
+    Returns the canonical radius_km=22.0 (eff_radius_km=32.0, grid_size=1100) DEMPatch from
+    memory or disk cache ONLY if its GeoTIFF already exists in %TEMP%, never initiating a new
+    network download.
+    """
+    if not HAS_RASTER_LIBS:
+        return None
+    snap_lat = round(float(lat) * 10.0) / 10.0
+    snap_lon = round(float(lon) * 10.0) / 10.0
+    eff_radius_km = 32.0
+    grid_size = 1100
+    d_deg = round(eff_radius_km / (111.0 * math.cos(math.radians(snap_lat))), 4)
+    min_lat, max_lat = round(snap_lat - d_deg, 4), round(snap_lat + d_deg, 4)
+    min_lon, max_lon = round(snap_lon - d_deg, 4), round(snap_lon + d_deg, 4)
+    cache_key = f"v2_{min_lon}_{min_lat}_{max_lon}_{max_lat}_{grid_size}"
+    if cache_key in _MEM_DEM_CACHE:
+        patch = _MEM_DEM_CACHE[cache_key]
+        if patch.contains(lat, lon):
+            return patch
+    key_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:14]
+    tif_path = os.path.join(tempfile.gettempdir(), f"usgs_3dep_dem_v2_{key_hash}.tif")
+    if os.path.exists(tif_path):
+        try:
+            with Image.open(tif_path) as img:
+                arr_m = np.array(img, dtype=np.float32)
+            patch = DEMPatch(arr_m, min_lon, min_lat, max_lon, max_lat, is_clipped_fallback=False)
+            _MEM_DEM_CACHE[cache_key] = patch
+            if patch.contains(lat, lon):
+                return patch
+        except Exception:
+            pass
+    return None
+
+
 def query_epqs_point(lat, lon, use_dem=True):
     """Query USGS 3DEP elevation (first via local cached 3DEP DEM raster when use_dem=True, falling back to EPQS HTTP API)."""
     if use_dem:
@@ -1073,18 +1142,37 @@ def query_epqs_point(lat, lon, use_dem=True):
 
 _MEM_ADMIN_CACHE = {}
 
+_FIPS_STATE_MAP = {
+    "01": ("Alabama", "AL"), "02": ("Alaska", "AK"), "04": ("Arizona", "AZ"), "05": ("Arkansas", "AR"),
+    "06": ("California", "CA"), "08": ("Colorado", "CO"), "09": ("Connecticut", "CT"), "10": ("Delaware", "DE"),
+    "11": ("District of Columbia", "DC"), "12": ("Florida", "FL"), "13": ("Georgia", "GA"), "15": ("Hawaii", "HI"),
+    "16": ("Idaho", "ID"), "17": ("Illinois", "IL"), "18": ("Indiana", "IN"), "19": ("Iowa", "IA"),
+    "20": ("Kansas", "KS"), "21": ("Kentucky", "KY"), "22": ("Louisiana", "LA"), "23": ("Maine", "ME"),
+    "24": ("Maryland", "MD"), "25": ("Massachusetts", "MA"), "26": ("Michigan", "MI"), "27": ("Minnesota", "MN"),
+    "28": ("Mississippi", "MS"), "29": ("Missouri", "MO"), "30": ("Montana", "MT"), "31": ("Nebraska", "NE"),
+    "32": ("Nevada", "NV"), "33": ("New Hampshire", "NH"), "34": ("New Jersey", "NJ"), "35": ("New Mexico", "NM"),
+    "36": ("New York", "NY"), "37": ("North Carolina", "NC"), "38": ("North Dakota", "ND"), "39": ("Ohio", "OH"),
+    "40": ("Oklahoma", "OK"), "41": ("Oregon", "OR"), "42": ("Pennsylvania", "PA"), "44": ("Rhode Island", "RI"),
+    "45": ("South Carolina", "SC"), "46": ("South Dakota", "SD"), "47": ("Tennessee", "TN"), "48": ("Texas", "TX"),
+    "49": ("Utah", "UT"), "50": ("Vermont", "VT"), "51": ("Virginia", "VA"), "53": ("Washington", "WA"),
+    "54": ("West Virginia", "WV"), "55": ("Wisconsin", "WI"), "56": ("Wyoming", "WY"), "72": ("Puerto Rico", "PR"),
+}
+
 
 def query_admin_boundaries(lat, lon, timeout=3.0):
     """
     Resolves County, State, and overlapping Federal Land units (National Park, Wilderness Area,
-    National Forest) for (lat, lon) with a strict timeout.
+    National Forest, USFWS/BLM) for (lat, lon) with a strict timeout and concurrent Census TIGERweb
+    County/State fallback.
     Cached in %TEMP% keyed by (round(lat, 4), round(lon, 4)) (~11m precision) so Sierra Crest
     pass boundary crossings are never misclassified.
     """
     rlat, rlon = round(float(lat), 4), round(float(lon), 4)
     cache_key = f"{rlat:.4f}_{rlon:.4f}"
     if cache_key in _MEM_ADMIN_CACHE:
-        return _MEM_ADMIN_CACHE[cache_key]
+        cached_mem = _MEM_ADMIN_CACHE[cache_key]
+        if isinstance(cached_mem, dict) and cached_mem.get("county") and cached_mem.get("state"):
+            return cached_mem
 
     key_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:14]
     cache_path = os.path.join(tempfile.gettempdir(), f"photo_analysis_admin_v1_{key_hash}.json")
@@ -1092,35 +1180,55 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            if isinstance(cached, dict) and cached.get("county"):
+            if isinstance(cached, dict) and cached.get("county") and cached.get("state"):
                 _MEM_ADMIN_CACHE[cache_key] = cached
                 return cached
         except Exception:
             pass
 
-    # Query USGS National Map govunits layers in a single /identify call:
-    # Layer 23: County or Equivalent, Layer 29: National Park, Layer 30: National Monument,
-    # Layer 31: National Forest, Layer 32: National Wilderness
-    params = {
-        "geometry": f"{lon:.6f},{lat:.6f}",
-        "geometryType": "esriGeometryPoint",
-        "sr": "4326",
-        "layers": "all:23,29,30,31,32",
-        "tolerance": "0",
-        "mapExtent": f"{lon - 0.05:.4f},{lat - 0.05:.4f},{lon + 0.05:.4f},{lat + 0.05:.4f}",
-        "imageDisplay": "100,100,96",
-        "returnGeometry": "false",
-        "f": "json",
-    }
-    identify_url = "https://carto.nationalmap.gov/arcgis/rest/services/govunits/MapServer/identify?" + urllib.parse.urlencode(params)
-    id_results = []
-    any_success = False
-    try:
-        raw = _fetch_url_bytes(identify_url, timeout=timeout)
-        id_results = json.loads(raw.decode("utf-8")).get("results", [])
-        any_success = True
-    except Exception:
-        id_results = []
+    def fetch_usgs_govunits():
+        params = {
+            "geometry": f"{lon:.6f},{lat:.6f}",
+            "geometryType": "esriGeometryPoint",
+            "sr": "4326",
+            "layers": "all:23,29,30,31,32,35,36",
+            "tolerance": "0",
+            "mapExtent": f"{lon - 0.05:.4f},{lat - 0.05:.4f},{lon + 0.05:.4f},{lat + 0.05:.4f}",
+            "imageDisplay": "100,100,96",
+            "returnGeometry": "false",
+            "f": "json",
+        }
+        identify_url = "https://carto.nationalmap.gov/arcgis/rest/services/govunits/MapServer/identify?" + urllib.parse.urlencode(params)
+        try:
+            raw = _fetch_url_bytes(identify_url, timeout=timeout)
+            return json.loads(raw.decode("utf-8")).get("results", []), True
+        except Exception:
+            return [], False
+
+    def fetch_census_tigerweb():
+        params = {
+            "geometry": f"{lon:.6f},{lat:.6f}",
+            "geometryType": "esriGeometryPoint",
+            "inSR": "4326",
+            "spatialRel": "esriSpatialRelIntersects",
+            "outFields": "NAME,BASENAME,STATE",
+            "returnGeometry": "false",
+            "f": "json",
+        }
+        tiger_url = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/1/query?" + urllib.parse.urlencode(params)
+        try:
+            raw = _fetch_url_bytes(tiger_url, timeout=timeout)
+            return json.loads(raw.decode("utf-8")).get("features", []), True
+        except Exception:
+            return [], False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_usgs = pool.submit(fetch_usgs_govunits)
+        fut_tiger = pool.submit(fetch_census_tigerweb)
+        id_results, usgs_ok = fut_usgs.result()
+        tiger_features, tiger_ok = fut_tiger.result()
+
+    any_success = usgs_ok or tiger_ok
 
     state_name = None
     state_code = None
@@ -1128,6 +1236,7 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
     national_parks = []
     wilderness_areas = []
     national_forests = []
+    other_federal_lands = []
 
     for r in id_results:
         lid = r.get("layerId")
@@ -1149,9 +1258,23 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
             nm = attr_ci.get("WILDERNESSNAME") or attr_ci.get("NAME")
             if nm and nm not in wilderness_areas:
                 wilderness_areas.append(nm)
+        elif lid in (35, 36):
+            nm = attr_ci.get("UNIT_NAME") or attr_ci.get("NAME") or attr_ci.get("GNIS_NAME")
+            if nm and nm not in other_federal_lands:
+                other_federal_lands.append(nm)
+
+    if (not county_name or not (state_name or state_code)) and tiger_features:
+        for tf in tiger_features:
+            t_attr = (tf.get("attributes") or {})
+            county_name = county_name or t_attr.get("NAME") or t_attr.get("BASENAME")
+            st_fips = str(t_attr.get("STATE") or "").zfill(2)
+            if st_fips in _FIPS_STATE_MAP:
+                st_full, st_abbr = _FIPS_STATE_MAP[st_fips]
+                state_name = state_name or st_full
+                state_code = state_code or st_abbr
 
     federal_lands = []
-    for lst in (wilderness_areas, national_parks, national_forests):
+    for lst in (wilderness_areas, national_parks, national_forests, other_federal_lands):
         for item in lst:
             if item not in federal_lands:
                 federal_lands.append(item)
@@ -1176,7 +1299,7 @@ def query_admin_boundaries(lat, lon, timeout=3.0):
         "location_formatted": ", ".join(loc_parts) if loc_parts else None,
     }
 
-    if any_success and (county_name or federal_lands):
+    if any_success and county_name and (state_name or state_code):
         _MEM_ADMIN_CACHE[cache_key] = out
         try:
             tmp_path = f"{cache_path}.tmp.{os.getpid()}"
@@ -1254,8 +1377,8 @@ def query_usgs_gnis(lat, lon, radius_km=12.0, _return_status=False):
             return layer_id, []
 
     features = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for layer_id, layer_items in pool.map(fetch_layer, (1, 3, 5, 6, 7)):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for layer_id, layer_items in pool.map(fetch_layer, (1, 5, 6, 7)):
             for item in layer_items:
                 attr = item.get("attributes", {})
                 geom = item.get("geometry", {})
@@ -1266,7 +1389,11 @@ def query_usgs_gnis(lat, lon, radius_km=12.0, _return_status=False):
                     continue
                 if f_type in ("Populated Place", "Civil", "Census"):
                     f_type = "PopulatedPlace"
-                elif f_type == "Locale" or (layer_id in (1, 3) and f_type != "PopulatedPlace"):
+                    for pfx in ("City of ", "Town of "):
+                        if name.startswith(pfx) and len(name) > len(pfx):
+                            name = name[len(pfx):].strip()
+                            break
+                elif f_type == "Locale" or (layer_id == 1 and f_type != "PopulatedPlace"):
                     continue
                 calc = calculate_haversine(lat, lon, f_lat, f_lon)
                 if calc["distance_km"] <= radius_km:
@@ -1289,15 +1416,58 @@ def query_usgs_gnis(lat, lon, radius_km=12.0, _return_status=False):
     return features
 
 
-def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _return_status=False):
+_NHD_STATUS_PATH = os.path.join(tempfile.gettempdir(), "photo_analysis_nhd_status.json")
+
+
+def _should_skip_nhd(cooldown_sec=600.0):
+    """Returns True if USGS NHD failed globally within the last cooldown_sec seconds."""
+    if not os.path.exists(_NHD_STATUS_PATH):
+        return False
+    try:
+        with open(_NHD_STATUS_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict) and not st.get("last_ok", True):
+            fail_ts = float(st.get("last_fail_ts") or 0.0)
+            if (time.time() - fail_ts) < cooldown_sec:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _record_nhd_status(ok):
+    """Persists global USGS NHD success/failure timestamp so concurrent/subsequent calls skip dead endpoints."""
+    try:
+        payload = {
+            "last_ok": bool(ok),
+            "last_fail_ts": 0.0 if ok else time.time(),
+            "updated_at": time.time(),
+        }
+        tmp_path = f"{_NHD_STATUS_PATH}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, _NHD_STATUS_PATH)
+    except Exception:
+        pass
+
+
+def _record_nhd_timeout():
+    """Records a global USGS NHD timeout/failure."""
+    _record_nhd_status(False)
+
+
+def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=6.5, _return_status=False):
     """
     Queries USGS National Hydrography Dataset (NHD) MapServer Layer 12 (NHDWaterbody) for:
     1. Named lakes/waterbodies (GNIS_NAME IS NOT NULL) across the full radius_km.
-    2. Unnamed alpine tarns/waterbodies within unnamed_radius_km (default 2.5 km around grid center),
+    2. Unnamed alpine tarns/waterbodies within unnamed_radius_km (default 6.5 km around grid center),
        restricted by FType/FCODE to LakePond (FType=390 or FCODE IN (39000,39004,39009,39010,39011,39012))
        and Reservoir (FType=436), excluding SwampMarsh (466), Ice Mass (378), and tiny seasonal puddles
        (AreaSqKm < 0.0005 when AreaSqKm is populated).
     """
+    if _should_skip_nhd(cooldown_sec=600.0):
+        return ([], False) if _return_status else []
+
     nhd_url = "https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/12/query"
     had_error = [False]
     valid_unnamed_fcodes = {39000, 39004, 39009, 39010, 39011, 39012}
@@ -1314,7 +1484,7 @@ def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _ret
             "where": "GNIS_NAME IS NOT NULL",
             "outFields": "GNIS_NAME,FTYPE,FCODE,AREASQKM,ELEVATION",
             "returnGeometry": "true",
-            "maxAllowableOffset": "0.0002",
+            "maxAllowableOffset": "0.002" if float(radius_km) > 20.0 else "0.0005",
             "outSR": "4326",
             "f": "json",
         }
@@ -1332,6 +1502,8 @@ def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _ret
             return []
 
     def fetch_unnamed():
+        if float(unnamed_radius_km) <= 0.0:
+            return []
         u_rad = min(float(radius_km), float(unnamed_radius_km))
         dlat = u_rad / 111.0
         dlon = u_rad / (111.0 * math.cos(math.radians(lat)))
@@ -1344,6 +1516,7 @@ def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _ret
             "where": "GNIS_NAME IS NULL AND (FTYPE IN (390, 436) OR FCODE IN (39000, 39004, 39009, 39010, 39011, 39012))",
             "outFields": "GNIS_NAME,FTYPE,FCODE,AREASQKM,ELEVATION",
             "returnGeometry": "true",
+            "maxAllowableOffset": "0.001",
             "outSR": "4326",
             "f": "json",
         }
@@ -1362,9 +1535,11 @@ def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _ret
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_named = pool.submit(fetch_named)
-        fut_unnamed = pool.submit(fetch_unnamed)
+        fut_unnamed = pool.submit(fetch_unnamed) if float(unnamed_radius_km) > 0.0 else None
         named_items = fut_named.result()
-        unnamed_items = fut_unnamed.result()
+        unnamed_items = fut_unnamed.result() if fut_unnamed is not None else []
+
+    _record_nhd_status(not had_error[0])
 
     named_by_key = {}
     for item in named_items:
@@ -1486,7 +1661,7 @@ def query_usgs_waterbodies(lat, lon, radius_km=12.0, unnamed_radius_km=2.5, _ret
 _OVERPASS_STATUS_PATH = os.path.join(tempfile.gettempdir(), "photo_analysis_overpass_status.json")
 
 
-def _should_skip_overpass(cooldown_sec=180.0):
+def _should_skip_overpass(cooldown_sec=900.0):
     """Returns True if Overpass failed globally within the last cooldown_sec seconds."""
     if not os.path.exists(_OVERPASS_STATUS_PATH):
         return False
@@ -1521,20 +1696,28 @@ def _record_overpass_status(ok):
 def query_overpass_peaks(lat, lon, radius_km=10.0, _return_status=False):
     """
     Queries Overpass API via POST with encoded payload to enrich or supplement features,
-    including multipolygon water relations within 8 km and unnamed alpine tarns/lakes within 2.5 km.
+    including multipolygon water relations within 12 km and unnamed alpine tarns/lakes within 6.5 km.
     Enforces a strict <= 3.8s total wall-clock budget across primary and at most one fast fallback,
-    and short-circuits immediately when Overpass is in its 180s global outage cooldown.
+    and short-circuits immediately when Overpass is in its 900s global outage cooldown.
     """
-    if _should_skip_overpass(cooldown_sec=180.0):
+    if _should_skip_overpass(cooldown_sec=900.0):
         return ([], False) if _return_status else []
 
     radius_m = int(min(radius_km, 15.0) * 1000)
-    water_radius_m = min(radius_m, 8000)
-    unnamed_water_m = min(radius_m, 2500)
+    water_radius_m = min(radius_m, 12000)
+    unnamed_water_m = min(radius_m, 6500)
 
     dlat = (radius_m / 1000.0) / 111.0
     dlon = (radius_m / 1000.0) / (111.0 * math.cos(math.radians(lat)))
     bbox_str = f"{lat - dlat:.4f},{lon - dlon:.4f},{lat + dlat:.4f},{lon + dlon:.4f}"
+
+    w_dlat = (water_radius_m / 1000.0) / 111.0
+    w_dlon = (water_radius_m / 1000.0) / (111.0 * math.cos(math.radians(lat)))
+    w_bbox_str = f"{lat - w_dlat:.4f},{lon - w_dlon:.4f},{lat + w_dlat:.4f},{lon + w_dlon:.4f}"
+
+    uw_dlat = (unnamed_water_m / 1000.0) / 111.0
+    uw_dlon = (unnamed_water_m / 1000.0) / (111.0 * math.cos(math.radians(lat)))
+    uw_bbox_str = f"{lat - uw_dlat:.4f},{lon - uw_dlon:.4f},{lat + uw_dlat:.4f},{lon + uw_dlon:.4f}"
 
     endpoints = [
         ("https://overpass-api.de/api/interpreter", 2, 2.2),
@@ -1553,14 +1736,15 @@ def query_overpass_peaks(lat, lon, radius_km=10.0, _return_status=False):
         eff_ovp_timeout = min(ovp_timeout, max(1, int(eff_req_timeout)))
         query = f"""[out:json][timeout:{eff_ovp_timeout}][bbox:{bbox_str}];
 (
-  node(around:{radius_m},{lat},{lon})["natural"="peak"]["name"];
-  node(around:{radius_m},{lat},{lon})["natural"="water"]["name"];
-  node(around:{radius_m},{lat},{lon})["natural"="saddle"]["name"];
-  node(around:{radius_m},{lat},{lon})["place"~"^(city|town|village|hamlet)$"]["name"];
-  way(around:{water_radius_m},{lat},{lon})["natural"="water"]["name"];
-  relation(around:{water_radius_m},{lat},{lon})["natural"="water"]["name"];
-  way(around:{unnamed_water_m},{lat},{lon})["natural"="water"][!"name"]["water"!~"river|stream|canal|ditch"];
-  relation(around:{unnamed_water_m},{lat},{lon})["natural"="water"][!"name"]["water"!~"river|stream|canal|ditch"];
+  node["natural"~"^(peak|saddle|spring|cliff|arch|pillar|rock|bay|cape|ridge)$"]["name"];
+  node["waterway"="waterfall"]["name"];
+  node["natural"="water"]["name"];
+  node["place"~"^(city|town|village|hamlet|island|islet)$"]["name"];
+  way({w_bbox_str})["waterway"="waterfall"]["name"];
+  way({w_bbox_str})["natural"~"^(water|bay|cliff|ridge)$"]["name"];
+  relation({w_bbox_str})["natural"="water"]["name"];
+  way({uw_bbox_str})["natural"="water"][!"name"]["water"!~"river|stream|canal|ditch"];
+  relation({uw_bbox_str})["natural"="water"][!"name"]["water"!~"river|stream|canal|ditch"];
 );
 out center tags;
 """
@@ -1609,12 +1793,30 @@ out center tags;
                     pass
             if tags.get("place") in ("city", "town", "village", "hamlet"):
                 nat_type = "PopulatedPlace"
+            elif tags.get("place") in ("island", "islet"):
+                nat_type = "Island"
+            elif tags.get("waterway") == "waterfall":
+                nat_type = "Falls"
             else:
-                nat_type = tags.get("natural", "feature").capitalize()
-                if nat_type == "Peak":
+                raw_nat = tags.get("natural", "feature").lower()
+                if raw_nat == "rock" and not (tags.get("ele") or tags.get("prominence")):
+                    continue
+                if raw_nat == "peak":
                     nat_type = "Summit"
-                elif nat_type == "Water":
+                elif raw_nat == "saddle":
+                    nat_type = "Gap"
+                elif raw_nat == "water":
                     nat_type = "Lake"
+                elif raw_nat == "spring":
+                    nat_type = "Spring"
+                elif raw_nat in ("cliff", "arch"):
+                    nat_type = "Cliff"
+                elif raw_nat in ("pillar", "rock"):
+                    nat_type = "Pillar"
+                elif raw_nat in ("bay", "cape", "ridge"):
+                    nat_type = raw_nat.capitalize()
+                else:
+                    nat_type = raw_nat.capitalize()
             item = {
                 "name": name,
                 "type": nat_type,
@@ -1678,6 +1880,13 @@ def _merge_feature_catalog(feature_lists):
                     by_name[key] = raw_rec
                 else:
                     existing = by_name[key]
+                    if raw_rec.get("type") == "Falls":
+                        d_falls = calculate_haversine(existing["lat"], existing["lon"], raw_rec["lat"], raw_rec["lon"])
+                        if d_falls["distance_km"] > 0.25:
+                            disambig_key = f"{key}#{round(raw_rec['lat'], 4)}_{round(raw_rec['lon'], 4)}"
+                            if disambig_key not in by_name:
+                                by_name[disambig_key] = raw_rec
+                            continue
                     if existing.get("type") == "Swamp" and raw_rec.get("type") == "Lake":
                         existing["type"] = "Lake"
                     if existing.get("elevation_ft") is None and raw_rec.get("elevation_ft") is not None:
@@ -1686,27 +1895,64 @@ def _merge_feature_catalog(feature_lists):
     return list(by_name.values()) + unnamed_waters
 
 
-def find_nearby_features(lat, lon, radius_km=12.0, verbose=False):
+def _populate_catalog_elevations(catalog_list, primary_dem, fallback_dem=None):
+    """
+    Populates elevation_ft and elevation_m on items in catalog_list whose elevation_ft is None,
+    preferring primary_dem (canonical dem_22 when available) and falling back to fallback_dem.
+    Returns True if any item's elevation was newly populated.
+    """
+    if not catalog_list or (primary_dem is None and fallback_dem is None):
+        return False
+    changed = False
+    for item in catalog_list:
+        if item.get("elevation_ft") is None:
+            f_lat, f_lon = item.get("lat"), item.get("lon")
+            if f_lat is None or f_lon is None:
+                continue
+            is_peak_like = item.get("type") in ("Summit", "Ridge", "Cliff", "Pillar")
+            e_ft, e_m = None, None
+            if primary_dem is not None and primary_dem.contains(f_lat, f_lon):
+                if is_peak_like:
+                    e_ft, e_m = primary_dem.sample_peak_ft_m(f_lat, f_lon)
+                else:
+                    e_ft, e_m = primary_dem.sample_ft_m(f_lat, f_lon)
+            if e_ft is None and fallback_dem is not None and fallback_dem is not primary_dem and fallback_dem.contains(f_lat, f_lon):
+                if is_peak_like:
+                    e_ft, e_m = fallback_dem.sample_peak_ft_m(f_lat, f_lon)
+                else:
+                    e_ft, e_m = fallback_dem.sample_ft_m(f_lat, f_lon)
+            if e_ft is not None:
+                item["elevation_ft"] = e_ft
+                item["elevation_m"] = e_m
+                changed = True
+    return changed
+
+
+def find_nearby_features(lat, lon, radius_km=12.0, verbose=False, named_only=False):
     """
     Finds nearby geographic features (summits, ridges, gaps, lakes, basins, valleys, streams, populated places)
     around (lat, lon). Caches ONLY camera-independent raw feature records in %TEMP% keyed by
-    v4_(round(lat, 2), round(lon, 2), quantized_radius_km), reuses any larger-radius cache
-    (R >= q_radius_km), tracks provider completeness (gnis_ok, nhd_ok, overpass_ok) to prevent
-    cache poisoning, coordinates concurrent cold-cache fetches via a lockfile, and recomputes exact
-    caller-relative distance and bearing on every call.
+    v4_(grid_lat, grid_lon, quantized_radius_km) on a 0.05-deg grid with safe <= 4.5 km neighbor-cell
+    reuse, overlaps get_dem_patch concurrently with feature queries, persists canonical DEM elevations
+    in raw_catalog, supports cache-safe named_only=True mode (upgrading partial_state when named_only=False),
+    and recomputes exact caller-relative distance and bearing on every call.
     """
-    dem = get_dem_patch(lat, lon, radius_km=radius_km)
-    grid_lat = round(float(lat), 2)
-    grid_lon = round(float(lon), 2)
+    grid_lat = round(float(lat) * 20.0) / 20.0
+    grid_lon = round(float(lon) * 20.0) / 20.0
     r_f = float(radius_km)
-    q_radius_km = 25 if r_f <= 25.0 else (40 if r_f <= 43.0 else int(math.ceil(r_f / 5.0) * 5))
+    q_radius_km = 25 if r_f <= 25.0 else (40 if r_f <= 46.0 else int(math.ceil(r_f / 5.0) * 5))
     cache_dir = tempfile.gettempdir()
 
-    candidate_radii = sorted(set([q_radius_km] + [r for r in (25, 40, 45, 50) if r >= q_radius_km]))
+    candidate_radii = sorted(set([q_radius_km] + [r for r in (25, 40, 46, 50) if r >= q_radius_km]))
 
-    def _is_cache_usable(loaded):
+    def _is_cache_usable(loaded, req_named_only=False):
         if not isinstance(loaded, dict) or not loaded.get("features") or not loaded.get("gnis_ok"):
             return False
+        if loaded.get("named_only") and not req_named_only:
+            return False
+        if req_named_only:
+            if loaded.get("nhd_ok") or loaded.get("nhd_named_ok"):
+                return True
         if loaded.get("nhd_ok") and loaded.get("overpass_ok"):
             return True
         now_ts = time.time()
@@ -1718,150 +1964,245 @@ def find_nearby_features(lat, lon, radius_km=12.0, verbose=False):
             or loaded.get("fetched_at")
             or 0.0
         )
-        # If both authoritative USGS sources (GNIS + NHD) succeeded and Overpass failed recently, serve cache for 10 min (600s)
-        if loaded.get("nhd_ok") and (now_ts - attempt_ts) < 600.0:
+        has_sufficient_features = len(loaded.get("features", [])) >= 20
+        # If both authoritative USGS sources (GNIS + NHD) succeeded and Overpass failed after an attempt, serve cache for 20 min (1200s)
+        if (loaded.get("nhd_ok") or (req_named_only and loaded.get("nhd_named_ok"))) and (now_ts - attempt_ts) < (1200.0 if has_sufficient_features else 600.0):
             return True
-        # If GNIS succeeded but NHD also timed out, serve cached GNIS catalog for 3 min (180s) to prevent back-to-back retry storms
-        if (now_ts - attempt_ts) < 180.0:
+        # If GNIS succeeded but NHD also timed out, serve cached GNIS catalog for 15 min (900s) when >=20 features exist
+        if (now_ts - attempt_ts) < (900.0 if has_sufficient_features else 180.0):
             return True
         return False
 
+    def _load_cell_entry(c_lat, c_lon, cand_r):
+        cand_key = f"v4_{c_lat:.2f}_{c_lon:.2f}_{cand_r}"
+        cand_hash = hashlib.md5(cand_key.encode("utf-8")).hexdigest()[:14]
+        cand_path = os.path.join(cache_dir, f"photo_analysis_features_{cand_key}_{cand_hash}.json")
+        loaded = _MEM_FEATURES_CACHE.get(cand_key)
+        if loaded is None or not _is_cache_usable(loaded, req_named_only=named_only):
+            if os.path.exists(cand_path):
+                try:
+                    with open(cand_path, "r", encoding="utf-8") as f:
+                        disk_loaded = json.load(f)
+                    if isinstance(disk_loaded, dict) and disk_loaded.get("features"):
+                        loaded = disk_loaded
+                        _MEM_FEATURES_CACHE[cand_key] = loaded
+                except Exception:
+                    pass
+        return loaded, cand_key, cand_path
+
     def _scan_cache():
         found_catalog = None
+        found_loaded_obj = None
+        found_key = None
+        found_path = None
         found_partial = None
         found_partial_r = q_radius_km
+
+        # 1. Check exact snapped 0.05-deg cell first
         for cand_r in candidate_radii:
-            cand_key = f"v4_{grid_lat:.2f}_{grid_lon:.2f}_{cand_r}"
-            cand_hash = hashlib.md5(cand_key.encode("utf-8")).hexdigest()[:14]
-            cand_path = os.path.join(cache_dir, f"photo_analysis_features_{cand_key}_{cand_hash}.json")
-
-            loaded = _MEM_FEATURES_CACHE.get(cand_key)
-            if loaded is None or not _is_cache_usable(loaded):
-                if os.path.exists(cand_path):
-                    try:
-                        with open(cand_path, "r", encoding="utf-8") as f:
-                            disk_loaded = json.load(f)
-                        if isinstance(disk_loaded, dict) and disk_loaded.get("features"):
-                            loaded = disk_loaded
-                            _MEM_FEATURES_CACHE[cand_key] = loaded
-                    except Exception:
-                        pass
-
+            loaded, cand_key, cand_path = _load_cell_entry(grid_lat, grid_lon, cand_r)
             if isinstance(loaded, dict) and loaded.get("features"):
-                if _is_cache_usable(loaded):
+                if _is_cache_usable(loaded, req_named_only=named_only):
                     found_catalog = loaded["features"]
+                    found_loaded_obj = loaded
+                    found_key = cand_key
+                    found_path = cand_path
                     break
                 elif found_partial is None and cand_r >= q_radius_km:
                     found_partial = loaded
                     found_partial_r = cand_r
-        return found_catalog, found_partial, found_partial_r
 
-    raw_catalog, partial_state, partial_r = _scan_cache()
+        # 2. If not found on exact cell, check adjacent 0.05-deg cells within d_cell_km <= 4.5 km
+        if found_catalog is None:
+            neighbor_offsets = [
+                (dlat, dlon)
+                for dlat in (-0.05, 0.0, 0.05)
+                for dlon in (-0.05, 0.0, 0.05)
+                if not (dlat == 0.0 and dlon == 0.0)
+            ]
+            best_neighbor = None
+            for dlat, dlon in neighbor_offsets:
+                cell_lat = round((grid_lat + dlat) * 20.0) / 20.0
+                cell_lon = round((grid_lon + dlon) * 20.0) / 20.0
+                d_cell_km = calculate_haversine(lat, lon, cell_lat, cell_lon)["distance_km"]
+                if d_cell_km > 4.5:
+                    continue
+                for cand_r in candidate_radii:
+                    if (float(cand_r) + 6.0 - d_cell_km) < r_f:
+                        continue
+                    loaded, cand_key, cand_path = _load_cell_entry(cell_lat, cell_lon, cand_r)
+                    if isinstance(loaded, dict) and loaded.get("features"):
+                        if _is_cache_usable(loaded, req_named_only=named_only):
+                            if best_neighbor is None or d_cell_km < best_neighbor[0]:
+                                best_neighbor = (d_cell_km, loaded, cand_key, cand_path)
+                            break
+                        elif found_partial is None and cand_r >= q_radius_km:
+                            found_partial = loaded
+                            found_partial_r = cand_r
+            if best_neighbor is not None:
+                _, found_loaded_obj, found_key, found_path = best_neighbor
+                found_catalog = found_loaded_obj["features"]
 
-    if raw_catalog is None:
-        lock_path = os.path.join(cache_dir, f"photo_analysis_features_v4_{grid_lat:.2f}_{grid_lon:.2f}.lock")
-        lock_acquired = False
-        wait_deadline = time.monotonic() + 7.5
-        while time.monotonic() < wait_deadline:
-            try:
-                if os.path.exists(lock_path):
-                    try:
-                        lock_age = time.time() - os.path.getmtime(lock_path)
-                    except OSError:
-                        lock_age = 0.0
-                    if lock_age >= 8.5:
+        return found_catalog, found_loaded_obj, found_key, found_path, found_partial, found_partial_r
+
+    dem_pool = ThreadPoolExecutor(max_workers=1)
+    fut_dem = dem_pool.submit(get_dem_patch, lat, lon, radius_km)
+    dem = None
+    dem_22 = None
+
+    try:
+        raw_catalog, loaded_cache_obj, loaded_cache_key, loaded_cache_path, partial_state, partial_r = _scan_cache()
+
+        if raw_catalog is None:
+            lock_path = os.path.join(cache_dir, f"photo_analysis_features_v4_{grid_lat:.2f}_{grid_lon:.2f}.lock")
+            lock_acquired = False
+            wait_deadline = time.monotonic() + 8.2
+            while time.monotonic() < wait_deadline:
+                try:
+                    if os.path.exists(lock_path):
                         try:
-                            os.remove(lock_path)
+                            lock_age = time.time() - os.path.getmtime(lock_path)
                         except OSError:
-                            pass
-                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(fd, "w", encoding="utf-8") as lf:
-                    lf.write(str(os.getpid()))
-                lock_acquired = True
-                break
-            except OSError:
-                time.sleep(0.25)
+                            lock_age = 0.0
+                        if lock_age >= 9.0:
+                            try:
+                                os.remove(lock_path)
+                            except OSError:
+                                pass
+                    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    with os.fdopen(fd, "w", encoding="utf-8") as lf:
+                        lf.write(str(os.getpid()))
+                    lock_acquired = True
+                    break
+                except OSError:
+                    time.sleep(0.25)
 
-        try:
-            # Re-check cache after lock wait so concurrent Stage 1 callers read freshly written disk cache
-            raw_catalog, partial_state, partial_r = _scan_cache()
-            if raw_catalog is None:
-                eff_r = partial_r if partial_state is not None else q_radius_km
-                cache_key = f"v4_{grid_lat:.2f}_{grid_lon:.2f}_{eff_r}"
-                key_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:14]
-                cache_path = os.path.join(cache_dir, f"photo_analysis_features_{cache_key}_{key_hash}.json")
+            try:
+                # Re-check cache after lock wait so concurrent Stage 1 callers read freshly written disk cache
+                raw_catalog, loaded_cache_obj, loaded_cache_key, loaded_cache_path, partial_state, partial_r = _scan_cache()
+                if raw_catalog is None:
+                    eff_r = partial_r if partial_state is not None else q_radius_km
+                    cache_key = f"v4_{grid_lat:.2f}_{grid_lon:.2f}_{eff_r}"
+                    key_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:14]
+                    cache_path = os.path.join(cache_dir, f"photo_analysis_features_{cache_key}_{key_hash}.json")
 
-                # Query with +3.0 km margin around grid center so edge callers and +2.5 km horizon lookups lose nothing
-                search_r = float(eff_r) + 3.0
-                now_ts = time.time()
-                need_gnis = not (partial_state and partial_state.get("gnis_ok"))
-                need_nhd = not (
-                    partial_state
-                    and (
-                        partial_state.get("nhd_ok")
-                        or (now_ts - float(partial_state.get("nhd_attempted_ts") or 0.0)) < 180.0
-                    )
-                )
-                need_osm = not (
-                    _should_skip_overpass(cooldown_sec=180.0)
-                    or (
-                        partial_state
-                        and (
-                            partial_state.get("overpass_ok")
-                            or (now_ts - float(partial_state.get("overpass_attempted_ts") or partial_state.get("overpass_attempted_at") or 0.0)) < 600.0
+                    # Query with +6.0 km margin around 0.05-deg grid center (or 52.0 km for the 40 km cross-valley bucket)
+                    search_r = 52.0 if eff_r == 40 else (float(eff_r) + 6.0)
+                    now_ts = time.time()
+                    was_named_only = bool(partial_state and partial_state.get("named_only"))
+                    need_gnis = not (partial_state and partial_state.get("gnis_ok"))
+                    need_nhd = not (
+                        _should_skip_nhd(cooldown_sec=600.0)
+                        or (
+                            partial_state
+                            and (
+                                partial_state.get("nhd_ok")
+                                or (named_only and partial_state.get("nhd_named_ok"))
+                                or (
+                                    not (was_named_only and not named_only)
+                                    and (now_ts - float(partial_state.get("nhd_attempted_ts") or 0.0)) < 600.0
+                                )
+                            )
                         )
                     )
-                )
+                    need_osm = (not named_only) and not (
+                        _should_skip_overpass(cooldown_sec=900.0)
+                        or (
+                            partial_state
+                            and (
+                                partial_state.get("overpass_ok")
+                                or (
+                                    partial_state.get("overpass_attempted")
+                                    and (now_ts - float(partial_state.get("overpass_attempted_ts") or partial_state.get("overpass_attempted_at") or 0.0)) < 900.0
+                                )
+                            )
+                        )
+                    )
 
-                gnis_features, gnis_ok = ([], True) if not need_gnis else ([], False)
-                nhd_features, nhd_ok = ([], bool(partial_state and partial_state.get("nhd_ok"))) if not need_nhd else ([], False)
-                osm_features, osm_ok = ([], bool(partial_state and partial_state.get("overpass_ok"))) if not need_osm else ([], False)
+                    gnis_features, gnis_ok = ([], True) if not need_gnis else ([], False)
+                    nhd_features, nhd_ok = ([], bool(partial_state and (partial_state.get("nhd_ok") or (named_only and partial_state.get("nhd_named_ok"))))) if not need_nhd else ([], False)
+                    osm_features, osm_ok = ([], bool(partial_state and partial_state.get("overpass_ok"))) if not need_osm else ([], False)
 
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    fut_gnis = pool.submit(query_usgs_gnis, grid_lat, grid_lon, search_r, True) if need_gnis else None
-                    fut_nhd = pool.submit(query_usgs_waterbodies, grid_lat, grid_lon, search_r, 2.5, True) if need_nhd else None
-                    fut_osm = pool.submit(query_overpass_peaks, grid_lat, grid_lon, min(search_r, 22.0), True) if need_osm else None
+                    nhd_unnamed_r = 0.0 if named_only else 6.5
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        fut_gnis = pool.submit(query_usgs_gnis, grid_lat, grid_lon, search_r, True) if need_gnis else None
+                        fut_nhd = pool.submit(query_usgs_waterbodies, grid_lat, grid_lon, search_r, nhd_unnamed_r, True) if need_nhd else None
+                        fut_osm = pool.submit(query_overpass_peaks, grid_lat, grid_lon, min(search_r, 22.0), True) if need_osm else None
 
-                    if fut_gnis is not None:
-                        gnis_features, gnis_ok = fut_gnis.result()
-                    if fut_nhd is not None:
-                        nhd_features, nhd_ok = fut_nhd.result()
-                    if fut_osm is not None:
-                        osm_features, osm_ok = fut_osm.result()
+                        if fut_gnis is not None:
+                            gnis_features, gnis_ok = fut_gnis.result()
+                        if fut_nhd is not None:
+                            nhd_features, nhd_ok = fut_nhd.result()
+                        if fut_osm is not None:
+                            osm_features, osm_ok = fut_osm.result()
 
-                prior_features = partial_state.get("features", []) if partial_state else []
-                raw_catalog = _merge_feature_catalog([prior_features, gnis_features, nhd_features, osm_features])
+                    prior_features = list(partial_state.get("features", [])) if partial_state else []
+                    if eff_r > 25:
+                        smaller_loaded, _, _ = _load_cell_entry(grid_lat, grid_lon, 25)
+                        if isinstance(smaller_loaded, dict) and smaller_loaded.get("features"):
+                            prior_features = list(smaller_loaded.get("features", [])) + prior_features
 
-                done_ts = time.time()
-                cache_obj = {
-                    "gnis_ok": bool(gnis_ok),
-                    "nhd_ok": bool(nhd_ok),
-                    "overpass_ok": bool(osm_ok),
-                    "overpass_attempted": True,
-                    "overpass_attempted_at": done_ts,
-                    "overpass_attempted_ts": done_ts,
-                    "nhd_attempted_ts": done_ts,
-                    "fetched_at": done_ts,
-                    "radius_km": eff_r,
-                    "features": raw_catalog,
-                }
-                if len(raw_catalog) > 0:
-                    _MEM_FEATURES_CACHE[cache_key] = cache_obj
-                    # Persist to disk when USGS GNIS succeeded so negative-cache cooldown timestamps prevent retry storms
-                    if gnis_ok:
-                        try:
-                            tmp_path = f"{cache_path}.tmp.{os.getpid()}"
-                            with open(tmp_path, "w", encoding="utf-8") as f:
-                                json.dump(cache_obj, f)
-                            os.replace(tmp_path, cache_path)
-                        except Exception:
-                            pass
-        finally:
-            if lock_acquired:
-                try:
-                    os.remove(lock_path)
-                except OSError:
-                    pass
+                    raw_catalog = _merge_feature_catalog([prior_features, gnis_features, nhd_features, osm_features])
+
+                    # Join DEM before persisting cache_obj so canonical elevations are saved to disk cache
+                    dem = fut_dem.result()
+                    dem_22 = dem if r_f <= 25.0 else (_get_cached_dem_22_if_exists(lat, lon) or dem)
+                    _populate_catalog_elevations(raw_catalog, dem_22 or dem, dem)
+
+                    done_ts = time.time()
+                    ovp_attempted = bool(not named_only and (need_osm or (partial_state and partial_state.get("overpass_attempted")) or _should_skip_overpass(cooldown_sec=900.0)))
+                    cache_obj = {
+                        "gnis_ok": bool(gnis_ok),
+                        "nhd_ok": False if named_only else bool(nhd_ok),
+                        "nhd_named_ok": bool(nhd_ok or (partial_state and partial_state.get("nhd_named_ok"))),
+                        "overpass_ok": False if named_only else bool(osm_ok),
+                        "named_only": bool(named_only),
+                        "overpass_attempted": ovp_attempted,
+                        "overpass_attempted_at": done_ts if ovp_attempted else 0.0,
+                        "overpass_attempted_ts": done_ts if ovp_attempted else 0.0,
+                        "nhd_attempted_ts": done_ts,
+                        "fetched_at": done_ts,
+                        "radius_km": eff_r,
+                        "features": raw_catalog,
+                    }
+                    if len(raw_catalog) > 0:
+                        _MEM_FEATURES_CACHE[cache_key] = cache_obj
+                        # Persist to disk when USGS GNIS succeeded so negative-cache cooldown timestamps prevent retry storms
+                        if gnis_ok:
+                            try:
+                                tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+                                with open(tmp_path, "w", encoding="utf-8") as f:
+                                    json.dump(cache_obj, f)
+                                os.replace(tmp_path, cache_path)
+                            except Exception:
+                                pass
+            finally:
+                if lock_acquired:
+                    try:
+                        os.remove(lock_path)
+                    except OSError:
+                        pass
+
+        if dem is None:
+            dem = fut_dem.result()
+        if dem_22 is None:
+            dem_22 = dem if r_f <= 25.0 else (_get_cached_dem_22_if_exists(lat, lon) or dem)
+    finally:
+        dem_pool.shutdown(wait=False)
+
+    # Back-fill canonical elevations into raw_catalog if loaded from an earlier cache where DEM had timed out
+    if raw_catalog and (dem_22 is not None or dem is not None):
+        if _populate_catalog_elevations(raw_catalog, dem_22 or dem, dem) and loaded_cache_obj is not None and loaded_cache_path:
+            loaded_cache_obj["features"] = raw_catalog
+            if loaded_cache_key:
+                _MEM_FEATURES_CACHE[loaded_cache_key] = loaded_cache_obj
+            try:
+                tmp_path = f"{loaded_cache_path}.tmp.{os.getpid()}"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(loaded_cache_obj, f)
+                os.replace(tmp_path, loaded_cache_path)
+            except Exception:
+                pass
 
     # Recompute exact caller-relative distance and bearing on every invocation,
     # and enforce 100 m (0.10 km) spatial proximity deduplication on unnamed water bodies
@@ -2443,12 +2784,13 @@ def compute_horizon_skyline(
             return az_min <= bearing <= az_max
         return bearing >= az_min or bearing <= az_max
 
-    all_named_extended = find_nearby_features(lat, lon, radius_km=float(radius_km) + 2.5)
-    all_named = [f for f in all_named_extended if f["distance_km"] <= float(radius_km) + 1.5]
+    reach_km = max(float(radius_km) + 1.5, 46.0) if float(radius_km) >= 40.0 else (float(radius_km) + 1.5)
+    all_named_extended = find_nearby_features(lat, lon, radius_km=max(float(radius_km) + 2.5, reach_km))
+    all_named = [f for f in all_named_extended if f["distance_km"] <= reach_km]
 
     major_landform_types = {
         "Summit", "Peak", "Ridge", "Gap", "Saddle", "Pass",
-        "Cliff", "Pillar", "Lake", "Basin", "PopulatedPlace",
+        "Cliff", "Pillar", "Lake", "Basin", "Cape", "Island", "Isthmus", "PopulatedPlace",
     }
     wide_named_cache = [None]
 
@@ -2456,18 +2798,20 @@ def compute_horizon_skyline(
         q_low = str(query_name).strip().lower()
         if not q_low:
             return None
+        q_tokens = re.findall(r"[a-z0-9]+", q_low)
         for pool_idx in range(2):
             if pool_idx == 0:
                 pool = all_named_extended
             else:
-                if float(radius_km) + 2.5 >= 40.0:
+                if max(float(radius_km) + 2.5, reach_km) >= 46.0:
                     break
                 if wide_named_cache[0] is None:
-                    wide_named_cache[0] = find_nearby_features(lat, lon, radius_km=40.0)
+                    wide_named_cache[0] = find_nearby_features(lat, lon, radius_km=46.0)
                 pool = wide_named_cache[0]
             exact_matches = []
             word_matches = []
             sub_matches = []
+            token_matches = []
             wb_pat = re.compile(r"\b" + re.escape(q_low) + r"\b", re.IGNORECASE)
             for nf in pool:
                 nf_name = str(nf.get("name") or "").strip()
@@ -2480,7 +2824,11 @@ def compute_horizon_skyline(
                     word_matches.append((is_major, dist_key, nf))
                 elif q_low in nf_low:
                     sub_matches.append((is_major, dist_key, nf))
-            for bucket in (exact_matches, word_matches, sub_matches):
+                elif len(q_tokens) >= 2:
+                    nf_tokens = set(re.findall(r"[a-z0-9]+", nf_low))
+                    if all(t in nf_tokens for t in q_tokens):
+                        token_matches.append((is_major, dist_key, nf))
+            for bucket in (exact_matches, word_matches, sub_matches, token_matches):
                 if bucket:
                     bucket.sort(key=lambda t: (t[0], t[1]))
                     return bucket[0][2]
@@ -2549,7 +2897,8 @@ def compute_horizon_skyline(
                         e_m = matched_nf.get("elevation_m") or round(e_ft * 0.3048)
                 extra_check_features.append({
                     "name": c_name.strip(),
-                    "type": "CheckPoint",
+                    "type": matched_nf.get("type", "CheckPoint") if matched_nf is not None else "CheckPoint",
+                    "_is_check_coord": True,
                     "distance_mi": calc["distance_mi"],
                     "distance_km": calc["distance_km"],
                     "bearing_deg": calc["bearing_deg"],
@@ -2563,19 +2912,39 @@ def compute_horizon_skyline(
             except Exception as exc:
                 sys.stderr.write(f"Warning: could not parse --check-coords '{raw_cc}': {exc}\n")
 
-    extended_types = ("Flat", "Bench", "Ridge", "Basin", "Lake", "Valley")
-    allowed_types = ("Summit", "Ridge", "Gap", "Saddle", "Cliff", "Pillar", "Lake", "Basin", "Flat", "Bench", "CheckPoint")
-    candidate_named = [
-        f for f in all_named
+    extended_types = ("Flat", "Bench", "Ridge", "Basin", "Lake", "Valley", "Island", "Cape", "Isthmus")
+    allowed_types = ("Summit", "Ridge", "Gap", "Saddle", "Cliff", "Pillar", "Lake", "Basin", "Flat", "Bench", "Cape", "Island", "Isthmus", "Arch", "CheckPoint")
+    raw_sector_candidates = [
+        dict(f) for f in all_named
         if f.get("type") in allowed_types
         and f.get("type") != "Valley"
+        and (f.get("type") not in ("Cape", "Island", "Isthmus") or (f.get("elevation_ft") or 0) >= 40)
         and in_azimuth_sector(f["bearing_deg"])
-    ] + extra_check_features
+    ]
+    cand_by_key = {}
+    candidate_named = []
+    for cf in raw_sector_candidates:
+        cf["_in_sector"] = True
+        ck = (str(cf.get("name") or "").strip().lower(), round(float(cf["lat"]), 4), round(float(cf["lon"]), 4))
+        if ck not in cand_by_key:
+            cand_by_key[ck] = cf
+            candidate_named.append(cf)
+    for cc_idx, ef in enumerate(extra_check_features):
+        ck = (str(ef.get("name") or "").strip().lower(), round(float(ef["lat"]), 4), round(float(ef["lon"]), 4))
+        if ck in cand_by_key:
+            cand_by_key[ck]["_is_check_coord"] = True
+            if "_cc_order" not in cand_by_key[ck]:
+                cand_by_key[ck]["_cc_order"] = cc_idx
+        else:
+            ef["_in_sector"] = bool(in_azimuth_sector(ef["bearing_deg"]))
+            ef["_cc_order"] = cc_idx
+            cand_by_key[ck] = ef
+            candidate_named.append(ef)
 
     named_results = []
     visible_features_in_fov = []
     occluded_features_in_fov = []
-    checked_coords_visibility = []
+    checked_coords_pairs = []
 
     for f in candidate_named:
         prof = compute_elevation_profile(
@@ -2655,36 +3024,47 @@ def compute_horizon_skyline(
                 entry["expected_x_px"] = int(round(x_frac * float(image_width)))
                 entry["projected_x_px"] = entry["expected_x_px"]
 
+        is_cc = bool(f.get("_is_check_coord") or f_type == "CheckPoint")
+        in_sec = bool(f.get("_in_sector", True))
+        if is_cc:
+            checked_coords_pairs.append((f.get("_cc_order", 9999), entry))
         if f_type == "CheckPoint":
-            checked_coords_visibility.append(entry)
             named_results.append(entry)
-        elif los == "VISIBLE":
-            visible_features_in_fov.append(entry)
-            named_results.append(entry)
-        elif f_type != "Valley":
-            occ_compact = {
-                "name": entry["name"],
-                "type": f_type,
-                "bearing_deg": entry["bearing_deg"],
-                "azimuth_deg": entry["bearing_deg"],
-                "distance_mi": entry["distance_mi"],
-                "distance_km": entry["distance_km"],
-                "elevation_ft": entry["elevation_ft"],
-                "elevation_m": entry["elevation_m"],
-                "target_vertical_angle_deg": entry["target_vertical_angle_deg"],
-                "vertical_angle_deg": entry["target_vertical_angle_deg"],
-                "clearance_deg": entry["clearance_deg"],
-                "line_of_sight": los,
-                "occluded_by": entry.get("occluded_by"),
-            }
-            if eff_center_az is not None:
-                occ_compact["in_fov"] = entry["in_fov"]
-                occ_compact["projected_x_fraction"] = entry["projected_x_fraction"]
-            if "visibility_note" in entry:
-                occ_compact["visibility_note"] = entry["visibility_note"]
-            occluded_features_in_fov.append(occ_compact)
-            if los == "CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING":
+        elif in_sec:
+            if los == "VISIBLE":
+                visible_features_in_fov.append(entry)
                 named_results.append(entry)
+            elif f_type != "Valley":
+                occ_compact = {
+                    "name": entry["name"],
+                    "type": f_type,
+                    "bearing_deg": entry["bearing_deg"],
+                    "azimuth_deg": entry["bearing_deg"],
+                    "distance_mi": entry["distance_mi"],
+                    "distance_km": entry["distance_km"],
+                    "elevation_ft": entry["elevation_ft"],
+                    "elevation_m": entry["elevation_m"],
+                    "target_vertical_angle_deg": entry["target_vertical_angle_deg"],
+                    "vertical_angle_deg": entry["target_vertical_angle_deg"],
+                    "clearance_deg": entry["clearance_deg"],
+                    "line_of_sight": los,
+                    "occluded_by": entry.get("occluded_by"),
+                    "lat": entry["lat"],
+                    "lon": entry["lon"],
+                }
+                if eff_center_az is not None:
+                    occ_compact["in_fov"] = entry["in_fov"]
+                    occ_compact["projected_x_fraction"] = entry["projected_x_fraction"]
+                if "visibility_note" in entry:
+                    occ_compact["visibility_note"] = entry["visibility_note"]
+                occluded_features_in_fov.append(occ_compact)
+                if los == "CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING" or is_cc:
+                    named_results.append(entry)
+        elif is_cc:
+            named_results.append(entry)
+
+    checked_coords_pairs.sort(key=lambda pair: pair[0])
+    checked_coords_visibility = [pair[1] for pair in checked_coords_pairs]
 
     # Sort named results by bearing when eff_center_az is given, else by bearing_deg
     if eff_center_az is not None:
@@ -2945,10 +3325,10 @@ def compute_horizon_skyline(
     return out
 
 
-def _fetch_usgs_topo_basemap_png(lat, lon, radius_km=5.0):
+def _fetch_usgs_topo_basemap_png(lat, lon, radius_km=5.0, max_attempts=2, timeout=7.5):
     """
     Downloads or loads from %TEMP% disk cache the USGS Topo basemap PNG for (lat, lon, radius_km)
-    using a 7.5s per-attempt timeout. Returns (topo_cache_path, min_lon, min_lat, max_lon, max_lat, width, height).
+    using a bounded per-attempt timeout. Returns (topo_cache_path, min_lon, min_lat, max_lon, max_lat, width, height).
     """
     dlat = radius_km / 111.0
     dlon = radius_km / (111.0 * math.cos(math.radians(lat)))
@@ -2973,14 +3353,14 @@ def _fetch_usgs_topo_basemap_png(lat, lon, radius_km=5.0):
         url = "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/export?" + urllib.parse.urlencode(params)
         raw_png = None
         last_err = None
-        for attempt in range(2):
+        for attempt in range(max(1, int(max_attempts))):
             try:
-                raw_png = _fetch_url_bytes(url, timeout=7.5)
+                raw_png = _fetch_url_bytes(url, timeout=float(timeout))
                 if raw_png and len(raw_png) > 512:
                     break
             except Exception as exc:
                 last_err = exc
-                if attempt == 0:
+                if attempt == 0 and int(max_attempts) > 1:
                     time.sleep(0.5)
         if not raw_png:
             raise last_err if last_err is not None else RuntimeError(f"Failed to download USGS Topo map from {url}")
@@ -3452,6 +3832,8 @@ def _filter_feature_list(
     types=None,
     az_min=None,
     az_max=None,
+    min_dist_mi=None,
+    min_dist_km=None,
     max_dist_mi=None,
     max_dist_km=None,
     search=None,
@@ -3467,8 +3849,10 @@ def _filter_feature_list(
             expanded.update(("peak", "summit"))
         if "pass" in expanded or "col" in expanded or "gap" in expanded or "saddle" in expanded:
             expanded.update(("pass", "col", "gap", "saddle"))
-        if "tarn" in expanded or "water" in expanded or "lake" in expanded or "pond" in expanded:
-            expanded.update(("tarn", "water", "lake", "pond"))
+        if any(a in expanded for a in ("tarn", "water", "lake", "pond", "bay", "lagoon", "channel")):
+            expanded.update(("tarn", "water", "lake", "pond", "bay", "lagoon", "channel"))
+        if any(a in expanded for a in ("cape", "point", "headland", "isthmus", "island", "bar", "beach")):
+            expanded.update(("cape", "point", "headland", "isthmus", "island", "bar", "beach"))
         if any(a in expanded for a in ("populatedplace", "populated place", "town", "city", "village", "settlement", "locale")):
             expanded.update(("populatedplace", "populated place", "town", "city", "village", "settlement", "locale"))
         allowed_types = expanded
@@ -3503,6 +3887,18 @@ def _filter_feature_list(
             elif az_max is not None:
                 if b_val > float(az_max):
                     continue
+        if min_dist_mi is not None:
+            d_mi = f.get("distance_mi")
+            if d_mi is None and f.get("distance_km") is not None:
+                d_mi = float(f["distance_km"]) * 0.621371
+            if d_mi is not None and float(d_mi) < float(min_dist_mi):
+                continue
+        if min_dist_km is not None:
+            d_km = f.get("distance_km")
+            if d_km is None and f.get("distance_mi") is not None:
+                d_km = float(f["distance_mi"]) * 1.609344
+            if d_km is not None and float(d_km) < float(min_dist_km):
+                continue
         if max_dist_mi is not None:
             d_mi = f.get("distance_mi")
             if d_mi is not None and float(d_mi) > float(max_dist_mi):
@@ -3672,8 +4068,9 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
             sector_items,
             key=lambda x: (
                 _is_unnamed_tarn(x),
-                0 if _v_ang(x) >= 0.0 else 1,
-                -_v_ang(x) if _v_ang(x) >= 0.0 else float(x.get("distance_km") or x.get("distance_mi") or 999.0),
+                0 if _v_ang(x) >= 0.0 else (1 if x.get("type") in ("Summit", "Peak", "Ridge", "Cliff", "Pillar", "Island", "Cape") else 2),
+                -_v_ang(x) if _v_ang(x) >= 0.0 else -(float(x.get("elevation_ft") or 0)),
+                -_v_ang(x),
                 float(x.get("distance_km") or x.get("distance_mi") or 999.0),
             ),
         )
@@ -3736,13 +4133,51 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
         return selected
 
     def _assemble(occ_slice, top360_slice, max_vis=None, max_hp=None, max_fg=None, max_cc=None):
-        vis_raw = _select_balanced_fov(res.get("visible_features_in_fov", []), max_vis)
+        def _feat_key(it):
+            return (
+                str(it.get("name") or "").strip().lower(),
+                round(float(it.get("lat") or 0.0), 4),
+                round(float(it.get("lon") or 0.0), 4),
+            )
+
+        cc_all = res.get("checked_coords_visibility", [])
+        if max_cc is None and max_vis is None:
+            cc_slice = list(cc_all)
+            cc_keys = {_feat_key(c) for c in cc_slice}
+            vis_raw = [v for v in res.get("visible_features_in_fov", []) if _feat_key(v) not in cc_keys]
+        else:
+            vis_all = res.get("visible_features_in_fov", [])
+            cc_all_keys = {_feat_key(c) for c in cc_all}
+            vis_cc = [v for v in vis_all if _feat_key(v) in cc_all_keys]
+            vis_other = [v for v in vis_all if _feat_key(v) not in cc_all_keys]
+            if max_vis is not None and vis_cc:
+                vis_cc_sel = _select_balanced_fov(vis_cc, max_vis)
+                rem_vis = max(0, max_vis - len(vis_cc_sel))
+                vis_other_sel = _select_balanced_fov(vis_other, rem_vis) if rem_vis > 0 else []
+                vis_raw = sorted(vis_cc_sel + vis_other_sel, key=_bearing_sort_key)
+            else:
+                vis_raw = _select_balanced_fov(vis_all, max_vis)
+            vis_keys = {_feat_key(v) for v in vis_raw}
+            all_vis_keys = {_feat_key(v) for v in vis_all}
+            cc_non_vis = [c for c in cc_all if _feat_key(c) not in vis_keys]
+            default_sky_types = {"Summit", "Peak", "Ridge", "Gap", "Saddle", "Cliff", "Pillar"}
+            # Place non-visible / coastal / non-default-type --check-coords items first so they are never starved
+            cc_prioritized = (
+                [c for c in cc_non_vis if _feat_key(c) not in all_vis_keys and c.get("in_fov", True)]
+                + [c for c in cc_non_vis if _feat_key(c) in all_vis_keys and c.get("type") not in default_sky_types]
+                + [c for c in cc_non_vis if _feat_key(c) not in all_vis_keys and not c.get("in_fov", True)]
+                + [c for c in cc_non_vis if _feat_key(c) in all_vis_keys and c.get("type") in default_sky_types]
+            )
+            cc_slice = cc_prioritized[:max_cc] if max_cc is not None else cc_prioritized
+            cc_keys = {_feat_key(c) for c in cc_slice}
+
+        occ_candidates = [o for o in occ_slice if _feat_key(o) not in cc_keys]
         hp_raw = _select_balanced_fov(res.get("dem_horizon_highpoints", []), max_hp)
         fg_raw = res.get("foreground_ridges", [])
         if max_fg is not None and len(fg_raw) > max_fg:
             fg_raw = _select_balanced_fov(fg_raw, max_fg)
 
-        occ_sorted = sorted(occ_slice, key=_bearing_sort_key)
+        occ_sorted = sorted(occ_candidates, key=_bearing_sort_key)
 
         vis_list = [_compact_skyline_item(item, level=1) for item in vis_raw]
         hp_list = [_compact_skyline_item(item, level=1, is_hp=True) for item in hp_raw]
@@ -3759,8 +4194,6 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
         if "dem_warning" in res:
             out_stdout["dem_warning"] = res["dem_warning"]
         if "checked_coords_visibility" in res:
-            cc_all = res["checked_coords_visibility"]
-            cc_slice = cc_all[:max_cc] if max_cc is not None else cc_all
             out_stdout["checked_coords_visibility"] = [
                 _compact_skyline_item(item, level=1) for item in cc_slice
             ]
@@ -3780,12 +4213,17 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
     min_occ_keep = min(4, len(picked_occ))
     for occ_n, top_n, mv, mhp, mfg, mcc in (
         (10, len(top360_full), None, None, None, None),
-        (8, 6, 14, 12, 4, 12),
-        (6, 5, 11, 10, 3, 10),
-        (max(4, min_occ_keep), 4, 9, 9, 2, 8),
-        (max(3, min_occ_keep), 3, 7, 7, 2, 6),
-        (2, 2, 5, 6, 1, 5),
-        (2, 1, 4, 4, 1, 4),
+        (8, 6, 14, 12, 4, 16),
+        (6, 5, 11, 10, 3, 14),
+        (max(4, min_occ_keep), 4, 9, 9, 2, 12),
+        (max(3, min_occ_keep), 3, 7, 7, 2, 10),
+        (2, 2, 5, 6, 1, 8),
+        (2, 1, 4, 4, 1, 8),
+        (2, 1, 4, 3, 1, 6),
+        (1, 0, 3, 1, 0, 5),
+        (1, 0, 3, 1, 0, 4),
+        (1, 0, 2, 1, 0, 4),
+        (1, 0, 1, 1, 0, 3),
     ):
         cand_stdout = _assemble(
             picked_occ[:occ_n],
@@ -3800,20 +4238,47 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
     return cand_stdout
 
 
-def _build_nearby_stdout(full_features, filtered_features, out_json_path=None, verbose=False, has_explicit_filters=False):
-    if out_json_path is None and len(format_compact_json(filtered_features)) <= 5450:
-        return filtered_features
+def _build_nearby_stdout(
+    full_features,
+    filtered_features,
+    out_json_path=None,
+    verbose=False,
+    has_explicit_filters=False,
+    types=None,
+):
+    pop_aliases = {"populatedplace", "populated place", "town", "city", "village", "settlement", "locale"}
+    only_populated_requested = False
+    if types:
+        req_set = {t.strip().lower() for t in str(types).split(",") if t.strip()}
+        if req_set and req_set <= pop_aliases:
+            only_populated_requested = True
+
+    work_features = list(filtered_features)
+    if not only_populated_requested:
+        pop_seen = 0
+        capped_features = []
+        for f in sorted(work_features, key=lambda x: float(x.get("distance_km", 999.0))):
+            if f.get("type") == "PopulatedPlace":
+                if pop_seen >= 4:
+                    continue
+                pop_seen += 1
+            capped_features.append(f)
+        work_features = capped_features
+
+    if out_json_path is None and len(format_compact_json(work_features)) <= 5450:
+        return work_features
 
     major_types = {
         "Summit", "Lake", "Gap", "Saddle", "Ridge", "Basin", "Valley",
         "Cliff", "Pillar", "Falls", "Glacier", "Range", "Arch", "Crater",
+        "Bay", "Cape", "Island", "Beach", "Bar", "Channel", "Isthmus",
         "PopulatedPlace",
     }
     if has_explicit_filters:
-        retained = list(filtered_features)
+        retained = list(work_features)
     else:
         retained = [
-            f for f in filtered_features
+            f for f in work_features
             if float(f.get("distance_km", 999.0)) <= 5.0 or f.get("type") in major_types
         ]
 
@@ -3872,25 +4337,57 @@ def _build_nearby_stdout(full_features, filtered_features, out_json_path=None, v
     if len(format_compact_json(summary)) <= 5450:
         return summary
 
+    summit_elevs = sorted(
+        float(f.get("elevation_ft") or 0)
+        for f in (full_features or retained)
+        if f.get("type") in ("Summit", "Peak") and (f.get("elevation_ft") or 0) > 0
+    )
+    top_quartile_summit_ft = summit_elevs[int(len(summit_elevs) * 0.75)] if summit_elevs else 1000.0
+    prom_summit_thresh_ft = max(1000.0, top_quartile_summit_ft)
+
     priority_types = {"Gap", "Saddle", "Ridge", "Basin", "Cliff", "Pillar"}
+    tier1_types = {
+        "Summit", "Peak", "Gap", "Saddle", "Ridge", "Basin", "Lake",
+        "Bay", "Cape", "Island", "Beach", "Bar", "Channel", "Isthmus", "Falls",
+        "PopulatedPlace",
+    }
     beyond_3km.sort(
         key=lambda f: (
             0 if (
                 (f.get("type") in priority_types and float(f.get("distance_km", 99.0)) <= 16.0)
-                or (f.get("type") in ("Summit", "Peak") and (float(f.get("distance_km", 99.0)) <= 12.0 or (f.get("elevation_ft") or 0) >= 12500))
+                or (f.get("type") in ("Summit", "Peak") and (float(f.get("distance_km", 99.0)) <= 12.0 or (f.get("elevation_ft") or 0) >= prom_summit_thresh_ft))
+                or (f.get("type") in ("Bay", "Cape", "Island", "Isthmus") and float(f.get("distance_km", 99.0)) <= 15.0)
                 or (f.get("type") == "Lake" and not f.get("is_unnamed_water") and float(f.get("distance_km", 99.0)) <= 10.0)
                 or (f.get("type") == "Valley" and float(f.get("distance_km", 99.0)) <= 8.0)
             ) else (
-                1 if f.get("type") in ("Summit", "Peak", "Gap", "Saddle", "Ridge", "Basin", "Lake", "PopulatedPlace") else 2
+                1 if f.get("type") in tier1_types else 2
             ),
             float(f.get("distance_km", 99.0)),
             -(f.get("elevation_ft") or 0),
         )
     )
     prioritized = within_3km_primary + beyond_3km + within_3km_excess_minor
+    max_ret_dist = max((float(f.get("distance_km", 0.0)) for f in prioritized), default=0.0)
+    far_pool = sorted(
+        [f for f in prioritized if float(f.get("distance_km", 0.0)) > 12.0],
+        key=lambda f: (
+            0 if f.get("type") in ("Summit", "Peak", "Ridge", "Cape", "Island", "Bay", "Gap", "Cliff", "Pillar") else 1,
+            -(float(f.get("elevation_ft") or 0)),
+            float(f.get("distance_km", 99.0)),
+        ),
+    )
 
-    for cap in (38, 34, 30, 26, 22):
-        sliced = sorted(prioritized[:cap], key=lambda x: x.get("distance_km", 0.0))
+    cap_tiers = (48, 42, 38, 34, 30, 26, 22) if has_explicit_filters else (38, 34, 30, 26, 22)
+    for cap in cap_tiers:
+        if max_ret_dist > 15.0 and len(prioritized) > cap and far_pool:
+            min_far = max(1, cap // 4)
+            reserved_far = far_pool[:min_far]
+            reserved_ids = {id(x) for x in reserved_far}
+            near_fill = [x for x in prioritized if id(x) not in reserved_ids][: max(0, cap - len(reserved_far))]
+            cand_slice = near_fill + reserved_far
+        else:
+            cand_slice = prioritized[:cap]
+        sliced = sorted(cand_slice, key=lambda x: x.get("distance_km", 0.0))
         summary = _make_summary(sliced)
         if len(format_compact_json(summary)) <= 5450:
             return summary
@@ -3990,6 +4487,8 @@ def main():
     peaks_parser.add_argument("--types", default=None, help="Case-insensitive comma-separated feature class filter (e.g. Lake,Summit,Gap,Ridge,Basin)")
     peaks_parser.add_argument("--az-min", type=float, default=None, help="Minimum bearing filter in degrees (handles 360 wrap-around when > --az-max)")
     peaks_parser.add_argument("--az-max", type=float, default=None, help="Maximum bearing filter in degrees")
+    peaks_parser.add_argument("--min-dist-mi", type=float, default=None, help="Minimum distance filter in miles")
+    peaks_parser.add_argument("--min-dist-km", type=float, default=None, help="Minimum distance filter in kilometers")
     peaks_parser.add_argument("--max-dist-mi", type=float, default=None, help="Maximum distance filter in miles")
     peaks_parser.add_argument("--max-dist-km", type=float, default=None, help="Maximum distance filter in kilometers")
     peaks_parser.add_argument("--search", default=None, help="Case-insensitive comma-separated substring filter on feature names")
@@ -4039,6 +4538,8 @@ def main():
         help="Optional 'lat,lon[,label]', 'Name:lat,lon', or '<Feature Name>' target to evaluate in the same DEM pass (may be passed multiple times)",
     )
     sky_parser.add_argument("--types", default=None, help="Case-insensitive comma-separated feature class filter (e.g. Lake,Summit,Gap,Ridge,Basin)")
+    sky_parser.add_argument("--min-dist-mi", type=float, default=None, help="Minimum feature distance filter in miles")
+    sky_parser.add_argument("--min-dist-km", type=float, default=None, help="Minimum feature distance filter in kilometers")
     sky_parser.add_argument("--max-dist-mi", type=float, default=None, help="Maximum feature distance filter in miles")
     sky_parser.add_argument("--max-dist-km", type=float, default=None, help="Maximum feature distance filter in kilometers")
     sky_parser.add_argument("--search", default=None, help="Case-insensitive comma-separated substring filter on feature names")
@@ -4164,13 +4665,25 @@ def main():
             base_features = full_features
         has_filters = any(
             v is not None
-            for v in (args.types, args.az_min, args.az_max, args.max_dist_mi, args.max_dist_km, args.search, args.max_results)
+            for v in (
+                args.types,
+                args.az_min,
+                args.az_max,
+                args.min_dist_mi,
+                args.min_dist_km,
+                args.max_dist_mi,
+                args.max_dist_km,
+                args.search,
+                args.max_results,
+            )
         )
         filtered = _filter_feature_list(
             base_features,
             types=args.types,
             az_min=args.az_min,
             az_max=args.az_max,
+            min_dist_mi=args.min_dist_mi,
+            min_dist_km=args.min_dist_km,
             max_dist_mi=args.max_dist_mi,
             max_dist_km=args.max_dist_km,
             search=args.search,
@@ -4182,6 +4695,7 @@ def main():
             out_json_path=args.out_json,
             verbose=args.verbose,
             has_explicit_filters=has_filters,
+            types=args.types,
         )
         _emit_json(full_features if args.out_json else filtered, args.out_json, stdout_data=stdout_payload)
 
@@ -4211,11 +4725,12 @@ def main():
         _emit_json(res, args.out_json, stdout_data=stdout_prof)
 
     elif args.command == "horizon-skyline":
+        t0_sky = time.monotonic()
         topo_pool = None
         topo_fut = None
         if args.out_topo:
             topo_pool = ThreadPoolExecutor(max_workers=1)
-            topo_fut = topo_pool.submit(_fetch_usgs_topo_basemap_png, args.lat, args.lon, args.topo_radius_km)
+            topo_fut = topo_pool.submit(_fetch_usgs_topo_basemap_png, args.lat, args.lon, args.topo_radius_km, 1, 6.0)
 
         try:
             res = compute_horizon_skyline(
@@ -4248,7 +4763,7 @@ def main():
             if args.out_topo:
                 try:
                     if topo_fut is not None:
-                        topo_fut.result()
+                        topo_fut.result(timeout=max(1.0, 8.5 - (time.monotonic() - t0_sky)))
                     topo_info = render_topo_map(
                         args.lat,
                         args.lon,
@@ -4270,7 +4785,10 @@ def main():
 
         res = _reorder_skyline_dict(res)
 
-        has_sky_filters = any(v is not None for v in (args.types, args.max_dist_mi, args.max_dist_km, args.search))
+        has_sky_filters = any(
+            v is not None
+            for v in (args.types, args.min_dist_mi, args.min_dist_km, args.max_dist_mi, args.max_dist_km, args.search)
+        )
         if has_sky_filters:
             filtered_res = dict(res)
             for list_key in ("visible_features_in_fov", "occluded_features_in_fov", "named_features_visibility"):
@@ -4278,15 +4796,19 @@ def main():
                     filtered_res[list_key] = _filter_feature_list(
                         filtered_res[list_key],
                         types=args.types,
+                        min_dist_mi=args.min_dist_mi,
+                        min_dist_km=args.min_dist_km,
                         max_dist_mi=args.max_dist_mi,
                         max_dist_km=args.max_dist_km,
                         search=args.search,
                     )
-            if any(v is not None for v in (args.max_dist_mi, args.max_dist_km, args.search)):
+            if any(v is not None for v in (args.min_dist_mi, args.min_dist_km, args.max_dist_mi, args.max_dist_km, args.search)):
                 for dem_key in ("dem_horizon_highpoints", "foreground_ridges"):
                     if dem_key in filtered_res:
                         filtered_res[dem_key] = _filter_feature_list(
                             filtered_res[dem_key],
+                            min_dist_mi=args.min_dist_mi,
+                            min_dist_km=args.min_dist_km,
                             max_dist_mi=args.max_dist_mi,
                             max_dist_km=args.max_dist_km,
                             search=args.search,
