@@ -290,7 +290,7 @@ def calibrate_azimuth(
                                 f"{len(parsed_anchors)} anchors across dx_span={dx_span:.2f} "
                                 f"(input hfov_deg={round(input_hfov_deg, 1)} deg had max residual {max_fixed_res:.2f} deg)."
                             )
-                        elif proj_mode == "cylindrical" or abs(implied_hfov - hfov_deg) > 10.0:
+                        elif proj_mode == "cylindrical" or solve_hfov:
                             stitch_estimate = {
                                 "solved_hfov_deg": round(implied_hfov, 1),
                                 "solved_center_azimuth_deg": round(center_az_fit % 360.0, 1),
@@ -1387,13 +1387,14 @@ def query_usgs_gnis(lat, lon, radius_km=12.0, _return_status=False):
                 f_type = attr.get("gaz_featureclass")
                 if not name or f_lat is None or f_lon is None:
                     continue
-                if f_type in ("Populated Place", "Civil", "Census"):
+                municipal_pfxs = ("City of ", "Town of ", "Village of ", "Borough of ")
+                if f_type in ("Populated Place", "Census") or (f_type == "Civil" and name.startswith(municipal_pfxs)):
                     f_type = "PopulatedPlace"
-                    for pfx in ("City of ", "Town of "):
+                    for pfx in municipal_pfxs:
                         if name.startswith(pfx) and len(name) > len(pfx):
                             name = name[len(pfx):].strip()
                             break
-                elif f_type == "Locale" or (layer_id == 1 and f_type != "PopulatedPlace"):
+                elif f_type in ("Locale", "Civil") or (layer_id == 1 and f_type != "PopulatedPlace"):
                     continue
                 calc = calculate_haversine(lat, lon, f_lat, f_lon)
                 if calc["distance_km"] <= radius_km:
@@ -2028,7 +2029,8 @@ def find_nearby_features(lat, lon, radius_km=12.0, verbose=False, named_only=Fal
                 if d_cell_km > 4.5:
                     continue
                 for cand_r in candidate_radii:
-                    if (float(cand_r) + 6.0 - d_cell_km) < r_f:
+                    cand_reach = 52.0 if cand_r == 40 else (float(cand_r) + 6.0)
+                    if (cand_reach - d_cell_km) < r_f:
                         continue
                     loaded, cand_key, cand_path = _load_cell_entry(cell_lat, cell_lon, cand_r)
                     if isinstance(loaded, dict) and loaded.get("features"):
@@ -2206,11 +2208,12 @@ def find_nearby_features(lat, lon, radius_km=12.0, verbose=False, named_only=Fal
 
     # Recompute exact caller-relative distance and bearing on every invocation,
     # and enforce 100 m (0.10 km) spatial proximity deduplication on unnamed water bodies
+    eff_reach_km = max(float(radius_km), 46.0) if float(radius_km) >= 40.0 else float(radius_km)
     caller_features = []
     seen_unnamed_coords = []
     for raw in raw_catalog:
         calc = calculate_haversine(lat, lon, raw["lat"], raw["lon"])
-        if calc["distance_km"] > radius_km:
+        if calc["distance_km"] > eff_reach_km:
             continue
         is_unnamed_water = bool(raw.get("is_unnamed_water") or str(raw.get("name", "")).startswith("Unnamed Tarn / Water Body"))
         if is_unnamed_water:
@@ -2273,7 +2276,7 @@ def find_nearby_features(lat, lon, radius_km=12.0, verbose=False, named_only=Fal
     epqs_cap = 20 if (dem is None or getattr(dem, "is_clipped_fallback", False)) else 8
     missing_elev = [
         f for f in unique_features
-        if f.get("elevation_ft") is None and f.get("type") in ("Summit", "Lake", "Gap", "Saddle", "Ridge", "Basin")
+        if f.get("elevation_ft") is None and f.get("type") in ("Summit", "Lake", "Reservoir", "Gap", "Saddle", "Ridge", "Basin")
     ][:epqs_cap]
     if missing_elev:
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -2790,7 +2793,7 @@ def compute_horizon_skyline(
 
     major_landform_types = {
         "Summit", "Peak", "Ridge", "Gap", "Saddle", "Pass",
-        "Cliff", "Pillar", "Lake", "Basin", "Cape", "Island", "Isthmus", "PopulatedPlace",
+        "Cliff", "Pillar", "Lake", "Reservoir", "Basin", "Cape", "Island", "Isthmus", "PopulatedPlace",
     }
     wide_named_cache = [None]
 
@@ -2835,26 +2838,58 @@ def compute_horizon_skyline(
         return None
 
     # Parse any explicit --check-coords entries (supports (lat, lon, label) tuples, "Name:lat,lon", "lat,lon[,Name]", or "<Feature Name>")
+    def _is_float_str(val):
+        try:
+            float(val)
+            return True
+        except (ValueError, TypeError):
+            return False
+
     extra_check_features = []
     if check_coords:
+        flat_raw_cc = []
+        for item in (check_coords if isinstance(check_coords, (list, tuple)) else [check_coords]):
+            if isinstance(item, (list, tuple)):
+                if len(item) in (2, 3) and all(isinstance(x, (int, float)) for x in item[:2]):
+                    flat_raw_cc.append(item)
+                else:
+                    flat_raw_cc.extend(item)
+            else:
+                flat_raw_cc.append(item)
+
         expanded_cc = []
-        for raw_cc in check_coords:
+        for raw_cc in flat_raw_cc:
             if isinstance(raw_cc, (tuple, list)):
                 expanded_cc.append(raw_cc)
             else:
                 s_cc = str(raw_cc).strip()
                 if not s_cc:
                     continue
-                if ":" not in s_cc and "," in s_cc:
-                    parts = [p.strip() for p in s_cc.split(",") if p.strip()]
-                    try:
-                        float(parts[0])
-                        float(parts[1])
-                        expanded_cc.append(s_cc)
-                    except (ValueError, IndexError):
-                        expanded_cc.extend(parts)
-                else:
-                    expanded_cc.append(s_cc)
+                for semi_chunk in re.split(r"\s*;\s*", s_cc):
+                    semi_chunk = semi_chunk.strip()
+                    if not semi_chunk:
+                        continue
+                    if ":" not in semi_chunk and "," in semi_chunk:
+                        parts = [p.strip() for p in semi_chunk.split(",") if p.strip()]
+                        if len(parts) == 2 and _is_float_str(parts[0]) and _is_float_str(parts[1]):
+                            expanded_cc.append(semi_chunk)
+                        elif len(parts) == 3 and _is_float_str(parts[0]) and _is_float_str(parts[1]) and not _is_float_str(parts[2]):
+                            expanded_cc.append(semi_chunk)
+                        elif len(parts) >= 4 and len(parts) % 2 == 0 and all(_is_float_str(p) for p in parts):
+                            for k in range(0, len(parts), 2):
+                                expanded_cc.append(f"{parts[k]},{parts[k + 1]}")
+                        else:
+                            expanded_cc.extend(parts)
+                    else:
+                        tokens = [
+                            t.strip()
+                            for t in re.findall(
+                                r"[^,;]+?:\s*[-+]?\d+(?:\.\d+)?\s*,\s*[-+]?\d+(?:\.\d+)?|[^,;]+",
+                                semi_chunk,
+                            )
+                            if t.strip()
+                        ]
+                        expanded_cc.extend(tokens)
 
         for raw_cc in expanded_cc:
             try:
@@ -2912,8 +2947,8 @@ def compute_horizon_skyline(
             except Exception as exc:
                 sys.stderr.write(f"Warning: could not parse --check-coords '{raw_cc}': {exc}\n")
 
-    extended_types = ("Flat", "Bench", "Ridge", "Basin", "Lake", "Valley", "Island", "Cape", "Isthmus")
-    allowed_types = ("Summit", "Ridge", "Gap", "Saddle", "Cliff", "Pillar", "Lake", "Basin", "Flat", "Bench", "Cape", "Island", "Isthmus", "Arch", "CheckPoint")
+    extended_types = ("Flat", "Bench", "Ridge", "Basin", "Lake", "Reservoir", "Valley", "Island", "Cape", "Isthmus")
+    allowed_types = ("Summit", "Ridge", "Gap", "Saddle", "Cliff", "Pillar", "Lake", "Reservoir", "Basin", "Flat", "Bench", "Cape", "Island", "Isthmus", "Arch", "CheckPoint")
     raw_sector_candidates = [
         dict(f) for f in all_named
         if f.get("type") in allowed_types
@@ -3135,7 +3170,7 @@ def compute_horizon_skyline(
     if dem is not None and eye_m is not None:
         ray_azimuths = []
         if center_az is not None and not has_explicit_sector:
-            half_span = float(round(min(180.0, hfov_deg / 2.0 + 15.0)))
+            half_span = float(round(min(180.0, hfov_deg / 2.0 + 20.0)))
             cur = -half_span
             while cur <= half_span + 1e-6:
                 ray_azimuths.append((center_az + cur) % 360.0)
@@ -3150,10 +3185,26 @@ def compute_horizon_skyline(
         az_rad = np.radians(az_arr)[:, None]
         cos_lat = math.cos(math.radians(lat))
 
-        # 1. Main horizon highpoints sweep (500.0 m to (radius_km + 1.5) * 1000.0)
+        # 1. Near-field foreground sweep (50.0 m to 500.0 m) computed first to detect fore-slope occlusion
+        fg_dists_m = np.linspace(50.0, 500.0, 24)
+        fg_lats = lat + (fg_dists_m[None, :] * np.cos(az_rad)) / 111139.0
+        fg_lons = lon + (fg_dists_m[None, :] * np.sin(az_rad)) / (111139.0 * cos_lat)
+        fg_elevs = dem.sample_m_array(fg_lats, fg_lons)
+        fg_drop = (fg_dists_m[None, :] ** 2) / (2.0 * r_eff)
+        fg_angs = np.degrees(np.arctan2((fg_elevs - fg_drop) - eye_m, fg_dists_m[None, :]))
+        fg_safe_all = np.where(np.isfinite(fg_angs), fg_angs, -999.0)
+        fg_max_by_az = np.max(fg_safe_all, axis=1)
+
+        # 2. Main horizon highpoints sweep (500.0 m to (radius_km + 1.5) * 1000.0) with dense 0.5-5.0 km zone
         sweep_r_km = float(radius_km) + 1.5
         n_ray_steps = max(160, min(320, int(round(sweep_r_km * 7.5))))
-        dists_m = np.linspace(500.0, sweep_r_km * 1000.0, n_ray_steps)
+        if sweep_r_km * 1000.0 > 5000.0:
+            dists_m = np.concatenate([
+                np.linspace(500.0, 5000.0, 110, endpoint=False),
+                np.linspace(5000.0, sweep_r_km * 1000.0, n_ray_steps - 110),
+            ])
+        else:
+            dists_m = np.linspace(500.0, sweep_r_km * 1000.0, n_ray_steps)
         p_lats = lat + (dists_m[None, :] * np.cos(az_rad)) / 111139.0
         p_lons = lon + (dists_m[None, :] * np.sin(az_rad)) / (111139.0 * cos_lat)
         elevs_2d = dem.sample_m_array(p_lats, p_lons)
@@ -3186,18 +3237,22 @@ def compute_horizon_skyline(
                 "elevation_m": round(e_m),
                 "lat": round(p_lat, 5),
                 "lon": round(p_lon, 5),
+                "_fg_max_ang": float(fg_max_by_az[idx_az]),
             })
 
         # Extract local horizon maxima (skyline peaks/highpoints across azimuths)
         for i, r in enumerate(horizon_rays):
+            fg_max_ang = r.pop("_fg_max_ang", -999.0)
             left_ang = horizon_rays[i - 1]["vertical_angle_deg"] if i > 0 else r["vertical_angle_deg"] - 0.1
             right_ang = horizon_rays[i + 1]["vertical_angle_deg"] if i + 1 < len(horizon_rays) else r["vertical_angle_deg"] - 0.1
             if r["vertical_angle_deg"] >= left_ang and r["vertical_angle_deg"] >= right_ang:
+                if r["vertical_angle_deg"] < fg_max_ang - 0.05:
+                    continue
                 matched_name = None
                 matched_nf = None
                 best_match_dist = 0.451
                 nearest_nf_str = None
-                best_nf_dist = 2.51
+                best_nf_dist = 6.01
                 for nf in all_named_extended:
                     nf_type = nf.get("type")
                     if nf_type in ("Summit", "Ridge", "Gap", "Saddle", "Peak", "Cliff", "Pillar"):
@@ -3207,9 +3262,12 @@ def compute_horizon_skyline(
                             best_match_dist = d_km
                             matched_name = nf["name"]
                             matched_nf = nf
-                        if d_km <= 2.5 and d_km < best_nf_dist:
+                        if d_km <= 6.0 and d_km < best_nf_dist:
                             best_nf_dist = d_km
-                            nearest_nf_str = f"{nf['name']} ({nf_type}, {d_km:.2f} km / {d_match['distance_mi']:.2f} mi)"
+                            d_from_nf = calculate_haversine(nf["lat"], nf["lon"], r["lat"], r["lon"])
+                            nearest_nf_str = (
+                                f"{nf['name']} ({nf_type}, highpoint is {d_match['distance_mi']:.2f} mi / {d_km:.2f} km {d_from_nf['cardinal']})"
+                            )
                 item = dict(r)
                 if matched_nf is not None and matched_nf.get("elevation_ft") is not None:
                     if item.get("elevation_ft") is None or matched_nf["elevation_ft"] > item["elevation_ft"]:
@@ -3234,14 +3292,6 @@ def compute_horizon_skyline(
                         horizon_peaks[-1] = item
                 else:
                     horizon_peaks.append(item)
-
-        # 2. Separate near-field foreground sweep (50.0 m to 500.0 m)
-        fg_dists_m = np.linspace(50.0, 500.0, 20)
-        fg_lats = lat + (fg_dists_m[None, :] * np.cos(az_rad)) / 111139.0
-        fg_lons = lon + (fg_dists_m[None, :] * np.sin(az_rad)) / (111139.0 * cos_lat)
-        fg_elevs = dem.sample_m_array(fg_lats, fg_lons)
-        fg_drop = (fg_dists_m[None, :] ** 2) / (2.0 * r_eff)
-        fg_angs = np.degrees(np.arctan2((fg_elevs - fg_drop) - eye_m, fg_dists_m[None, :]))
 
         fg_rays = []
         for idx_az, az in enumerate(ray_azimuths):
@@ -3524,7 +3574,7 @@ def render_synthetic_pano(
     # Determine azimuth sweep range
     if az_min is None or az_max is None:
         if center_az is not None:
-            half_span = min(180.0, hfov_deg / 2.0 + 18.0)
+            half_span = min(180.0, hfov_deg / 2.0 + 20.0)
             az_start = center_az - half_span
             az_span = half_span * 2.0
         else:
@@ -3542,7 +3592,13 @@ def render_synthetic_pano(
 
     # Vectorized bilinear DEM sampling across (n_cols, n_dists)
     n_dists = 550
-    dists = np.linspace(50.0, radius_km * 1000.0, n_dists)
+    if float(radius_km) * 1000.0 > 2500.0:
+        dists = np.concatenate([
+            np.linspace(50.0, 2500.0, 125, endpoint=False),
+            np.linspace(2500.0, float(radius_km) * 1000.0, n_dists - 125),
+        ])
+    else:
+        dists = np.linspace(50.0, float(radius_km) * 1000.0, n_dists)
     az_rad = np.radians(az_vals)[:, None]
     cos_lat = math.cos(math.radians(lat))
 
@@ -3550,10 +3606,11 @@ def render_synthetic_pano(
     p_lons = lon + (dists[None, :] * np.sin(az_rad)) / (111139.0 * cos_lat)
     elevs = dem.sample_m_array(p_lats, p_lons)
 
-    # Smoothed radial slope over ~150m window along each ray to detect flat basins/meadows/lakes cleanly
-    step_m = float(dists[1] - dists[0])
+    # Smoothed radial slope over 4-step window along each ray using exact per-sample distance span
+    pad_d = np.pad(dists, (2, 2), mode="edge")
+    span_m = np.maximum(1.0, pad_d[4:] - pad_d[:-4])[None, :]
     pad_e = np.pad(elevs, ((0, 0), (2, 2)), mode="edge")
-    radial_grad = np.abs(pad_e[:, 4:] - pad_e[:, :-4]) / (4.0 * step_m)
+    radial_grad = np.abs(pad_e[:, 4:] - pad_e[:, :-4]) / span_m
 
     # Earth curvature & refraction correction
     r_eff = 6371000.0 / (1.0 - 0.13)
@@ -3849,8 +3906,8 @@ def _filter_feature_list(
             expanded.update(("peak", "summit"))
         if "pass" in expanded or "col" in expanded or "gap" in expanded or "saddle" in expanded:
             expanded.update(("pass", "col", "gap", "saddle"))
-        if any(a in expanded for a in ("tarn", "water", "lake", "pond", "bay", "lagoon", "channel")):
-            expanded.update(("tarn", "water", "lake", "pond", "bay", "lagoon", "channel"))
+        if any(a in expanded for a in ("tarn", "water", "lake", "reservoir", "pond", "bay", "lagoon", "channel")):
+            expanded.update(("tarn", "water", "lake", "reservoir", "pond", "bay", "lagoon", "channel"))
         if any(a in expanded for a in ("cape", "point", "headland", "isthmus", "island", "bar", "beach")):
             expanded.update(("cape", "point", "headland", "isthmus", "island", "bar", "beach"))
         if any(a in expanded for a in ("populatedplace", "populated place", "town", "city", "village", "settlement", "locale")):
@@ -4008,8 +4065,20 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
         unnamed_tarns = [o for o in group if str(o.get("name", "")).startswith("Unnamed Tarn / Water Body")]
         unnamed_tarns.sort(key=lambda o: o.get("distance_mi") if o.get("distance_mi") is not None else 999.0)
 
-        cent_named = [o for o in named if o.get("line_of_sight") == "CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING"]
-        corridor_types = {"Gap", "Saddle", "Pass", "Summit", "Peak", "Lake", "Basin", "Ridge"}
+        cent_major = [
+            o for o in named
+            if o.get("line_of_sight") == "CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING"
+            and (
+                o.get("type") in ("Summit", "Peak", "Ridge", "Lake", "Reservoir", "Basin", "Pass", "Gap", "Saddle", "Cliff", "Pillar")
+                or (o.get("distance_mi") if o.get("distance_mi") is not None else 999.0) <= 3.5
+            )
+        ]
+        cent_minor = [
+            o for o in named
+            if o.get("line_of_sight") == "CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING"
+            and o not in cent_major
+        ]
+        corridor_types = {"Gap", "Saddle", "Pass", "Summit", "Peak", "Lake", "Reservoir", "Basin", "Ridge"}
         near_priority = [
             o for o in named
             if (o.get("distance_mi") if o.get("distance_mi") is not None else 999.0) <= 3.5
@@ -4035,7 +4104,7 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
                 interleaved.append(closest[i])
             if i < len(highest_all):
                 interleaved.append(highest_all[i])
-        return cent_named + near_priority + closest[:4] + highest_mid[:4] + interleaved + unnamed_tarns[:2]
+        return cent_major + near_priority + closest[:4] + highest_mid[:4] + cent_minor + interleaved + unnamed_tarns[:2]
 
     picked_occ = []
     seen_occ = set()
@@ -4074,10 +4143,19 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
                 float(x.get("distance_km") or x.get("distance_mi") or 999.0),
             ),
         )
+        major_prox_types = {
+            "Summit", "Peak", "Ridge", "Gap", "Saddle", "Pass",
+            "Basin", "Flat", "Reservoir", "Cliff", "Pillar", "Island", "Cape",
+        }
         by_prox = sorted(
             sector_items,
             key=lambda x: (
                 _is_unnamed_tarn(x),
+                0 if (
+                    float(x.get("distance_km") or 999.0) <= 5.0
+                    or x.get("type") in major_prox_types
+                    or (x.get("type") == "Lake" and x.get("source") != "OpenStreetMap")
+                ) else 1,
                 float(x.get("distance_km") or x.get("distance_mi") or 999.0),
                 -_v_ang(x),
             ),
@@ -4132,7 +4210,9 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
         selected.sort(key=_bearing_sort_key)
         return selected
 
-    def _assemble(occ_slice, top360_slice, max_vis=None, max_hp=None, max_fg=None, max_cc=None):
+    top360_full = res.get("top_dominant_360_visible_summits", [])
+
+    def _assemble(occ_slice, top_n, max_vis=None, max_hp=None, max_fg=None, max_cc=None):
         def _feat_key(it):
             return (
                 str(it.get("name") or "").strip().lower(),
@@ -4172,18 +4252,41 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
             cc_keys = {_feat_key(c) for c in cc_slice}
 
         occ_candidates = [o for o in occ_slice if _feat_key(o) not in cc_keys]
-        hp_raw = _select_balanced_fov(res.get("dem_horizon_highpoints", []), max_hp)
+        all_hp = res.get("dem_horizon_highpoints", [])
+        vis_names_low = {
+            str(v.get("name") or "").strip().lower()
+            for v in vis_raw
+            if v.get("name")
+        }
+        if max_hp is not None:
+            hp_pool = [
+                h for h in all_hp
+                if str(h.get("matched_named_feature") or "").strip().lower() not in vis_names_low
+            ]
+            if not hp_pool and all_hp:
+                hp_pool = all_hp[:1]
+            hp_raw = _select_balanced_fov(hp_pool, max_hp)
+        else:
+            hp_raw = list(all_hp)
         fg_raw = res.get("foreground_ridges", [])
         if max_fg is not None and len(fg_raw) > max_fg:
             fg_raw = _select_balanced_fov(fg_raw, max_fg)
 
         occ_sorted = sorted(occ_candidates, key=_bearing_sort_key)
 
+        if max_vis is not None:
+            top360_non_dup = [
+                t for t in top360_full
+                if str(t.get("name") or "").strip().lower() not in vis_names_low
+            ] or top360_full[:1]
+        else:
+            top360_non_dup = top360_full
+
         vis_list = [_compact_skyline_item(item, level=1) for item in vis_raw]
         hp_list = [_compact_skyline_item(item, level=1, is_hp=True) for item in hp_raw]
         fg_list = [_compact_skyline_item(item, level=1) for item in fg_raw]
         occ_list = [_compact_skyline_item(item, level=1) for item in occ_sorted]
-        top360_list = [_compact_skyline_item(item, level=1) for item in top360_slice]
+        top360_list = [_compact_skyline_item(item, level=1) for item in top360_non_dup[:top_n]]
 
         out_stdout = {
             "camera": res.get("camera"),
@@ -4209,25 +4312,31 @@ def _build_skyline_stdout(res, out_json_path=None, verbose=False):
         out_stdout["occluded_features_in_fov"] = occ_list
         return out_stdout
 
-    top360_full = res.get("top_dominant_360_visible_summits", [])
     min_occ_keep = min(4, len(picked_occ))
     for occ_n, top_n, mv, mhp, mfg, mcc in (
         (10, len(top360_full), None, None, None, None),
         (8, 6, 14, 12, 4, 16),
         (6, 5, 11, 10, 3, 14),
-        (max(4, min_occ_keep), 4, 9, 9, 2, 12),
-        (max(3, min_occ_keep), 3, 7, 7, 2, 10),
-        (2, 2, 5, 6, 1, 8),
-        (2, 1, 4, 4, 1, 8),
+        (max(4, min_occ_keep), 4, 9, 9, 3, 12),
+        (max(3, min_occ_keep), 3, 8, 7, 2, 10),
+        (2, 2, 8, 5, 2, 9),
+        (2, 1, 8, 4, 2, 8),
+        (2, 1, 7, 4, 2, 8),
+        (2, 1, 6, 3, 2, 7),
+        (2, 1, 5, 3, 2, 6),
+        (2, 1, 5, 3, 1, 6),
         (2, 1, 4, 3, 1, 6),
+        (1, 1, 4, 3, 1, 5),
+        (1, 1, 4, 2, 1, 5),
+        (1, 0, 4, 2, 1, 5),
+        (1, 0, 3, 2, 1, 5),
         (1, 0, 3, 1, 0, 5),
         (1, 0, 3, 1, 0, 4),
-        (1, 0, 2, 1, 0, 4),
-        (1, 0, 1, 1, 0, 3),
+        (1, 0, 2, 1, 0, 3),
     ):
         cand_stdout = _assemble(
             picked_occ[:occ_n],
-            top360_full[:top_n],
+            top_n,
             max_vis=mv,
             max_hp=mhp,
             max_fg=mfg,
@@ -4253,23 +4362,34 @@ def _build_nearby_stdout(
         if req_set and req_set <= pop_aliases:
             only_populated_requested = True
 
+    def _is_non_municipal_grant(f):
+        nm_low = str(f.get("name") or "").strip().lower()
+        return any(w in nm_low for w in ("rancho ", " grant", " township", " county", " parish", " borough", " y "))
+
     work_features = list(filtered_features)
     if not only_populated_requested:
-        pop_seen = 0
-        capped_features = []
-        for f in sorted(work_features, key=lambda x: float(x.get("distance_km", 999.0))):
-            if f.get("type") == "PopulatedPlace":
-                if pop_seen >= 4:
-                    continue
-                pop_seen += 1
-            capped_features.append(f)
-        work_features = capped_features
+        work_features = [
+            f for f in work_features
+            if not (f.get("type") == "PopulatedPlace" and _is_non_municipal_grant(f))
+        ]
+        pop_candidates = sorted(
+            [f for f in work_features if f.get("type") == "PopulatedPlace"],
+            key=lambda x: (
+                0 if x.get("source") == "USGS GNIS" else 1,
+                float(x.get("distance_km", 999.0)),
+            ),
+        )
+        kept_pop_ids = {id(p) for p in pop_candidates[:6]}
+        work_features = [
+            f for f in work_features
+            if f.get("type") != "PopulatedPlace" or id(f) in kept_pop_ids
+        ]
 
     if out_json_path is None and len(format_compact_json(work_features)) <= 5450:
         return work_features
 
     major_types = {
-        "Summit", "Lake", "Gap", "Saddle", "Ridge", "Basin", "Valley",
+        "Summit", "Lake", "Reservoir", "Gap", "Saddle", "Ridge", "Basin", "Valley",
         "Cliff", "Pillar", "Falls", "Glacier", "Range", "Arch", "Crater",
         "Bay", "Cape", "Island", "Beach", "Bar", "Channel", "Isthmus",
         "PopulatedPlace",
@@ -4347,7 +4467,7 @@ def _build_nearby_stdout(
 
     priority_types = {"Gap", "Saddle", "Ridge", "Basin", "Cliff", "Pillar"}
     tier1_types = {
-        "Summit", "Peak", "Gap", "Saddle", "Ridge", "Basin", "Lake",
+        "Summit", "Peak", "Gap", "Saddle", "Ridge", "Basin", "Lake", "Reservoir",
         "Bay", "Cape", "Island", "Beach", "Bar", "Channel", "Isthmus", "Falls",
         "PopulatedPlace",
     }
@@ -4357,7 +4477,8 @@ def _build_nearby_stdout(
                 (f.get("type") in priority_types and float(f.get("distance_km", 99.0)) <= 16.0)
                 or (f.get("type") in ("Summit", "Peak") and (float(f.get("distance_km", 99.0)) <= 12.0 or (f.get("elevation_ft") or 0) >= prom_summit_thresh_ft))
                 or (f.get("type") in ("Bay", "Cape", "Island", "Isthmus") and float(f.get("distance_km", 99.0)) <= 15.0)
-                or (f.get("type") == "Lake" and not f.get("is_unnamed_water") and float(f.get("distance_km", 99.0)) <= 10.0)
+                or (f.get("type") in ("Lake", "Reservoir") and not f.get("is_unnamed_water") and float(f.get("distance_km", 99.0)) <= 10.0)
+                or (f.get("type") == "PopulatedPlace" and f.get("source") == "USGS GNIS" and float(f.get("distance_km", 99.0)) <= 10.0)
                 or (f.get("type") == "Valley" and float(f.get("distance_km", 99.0)) <= 8.0)
             ) else (
                 1 if f.get("type") in tier1_types else 2
@@ -4380,7 +4501,7 @@ def _build_nearby_stdout(
     cap_tiers = (48, 42, 38, 34, 30, 26, 22) if has_explicit_filters else (38, 34, 30, 26, 22)
     for cap in cap_tiers:
         if max_ret_dist > 15.0 and len(prioritized) > cap and far_pool:
-            min_far = max(1, cap // 4)
+            min_far = max(1, cap // 2) if (has_explicit_filters and not within_3km_primary) else max(1, cap // 4)
             reserved_far = far_pool[:min_far]
             reserved_ids = {id(x) for x in reserved_far}
             near_fill = [x for x in prioritized if id(x) not in reserved_ids][: max(0, cap - len(reserved_far))]
@@ -4457,6 +4578,13 @@ def main():
         help="Comma- or space-separated bearings or 'Name:bearing' pairs to project into x_fraction space (e.g. --project-bearings 'Peak A:73.2' 'Peak B:109.0' or 'PeakA:73.2,PeakB:109.0')",
     )
     cal_parser.add_argument(
+        "--skyline-json",
+        dest="skyline_json",
+        type=str,
+        default=None,
+        help="Optional path to saved Stage 1 <photo_stem>_skyline.json to re-project visible features and DEM highpoints onto the calibrated FOV",
+    )
+    cal_parser.add_argument(
         "--projection",
         choices=["auto", "rectilinear", "cylindrical"],
         default="auto",
@@ -4524,6 +4652,13 @@ def main():
     sky_parser.add_argument("--az-max", type=float, default=360.0, help="Maximum azimuth in degrees (default: 360.0)")
     sky_parser.add_argument("--az-step", type=float, default=1.0, help="Azimuth step in degrees for DEM ray sweep (default: 1.0)")
     sky_parser.add_argument("--center-az", type=float, default=None, help="Estimated camera center azimuth (degrees) to compute FOV bounds and pixel-X fraction")
+    sky_parser.add_argument(
+        "--anchor",
+        nargs="+",
+        action="append",
+        default=None,
+        help="Optional 'bearing_deg:x_fraction' or 'Name:bearing_deg:x_fraction' anchor(s) to auto-calibrate center_az before computing horizon-skyline",
+    )
     sky_parser.add_argument("--hfov-deg", "--fov-deg", "--fov", dest="hfov_deg", type=float, default=54.4, help="Horizontal field of view in degrees (default: 54.4 for 35mm full-frame)")
     sky_parser.add_argument(
         "--projection",
@@ -4533,9 +4668,10 @@ def main():
     )
     sky_parser.add_argument(
         "--check-coords",
+        nargs="+",
         action="append",
         default=None,
-        help="Optional 'lat,lon[,label]', 'Name:lat,lon', or '<Feature Name>' target to evaluate in the same DEM pass (may be passed multiple times)",
+        help="Optional 'lat,lon[,label]', 'Name:lat,lon', or '<Feature Name>' target(s) to evaluate in the same DEM pass (supports multiple space-, comma-, or semicolon-separated items)",
     )
     sky_parser.add_argument("--types", default=None, help="Case-insensitive comma-separated feature class filter (e.g. Lake,Summit,Gap,Ridge,Basin)")
     sky_parser.add_argument("--min-dist-mi", type=float, default=None, help="Minimum feature distance filter in miles")
@@ -4638,6 +4774,64 @@ def main():
         except ValueError as exc:
             sys.stderr.write(f"{exc}\n")
             sys.exit(1)
+        if args.skyline_json and os.path.exists(args.skyline_json):
+            try:
+                with open(args.skyline_json, "r", encoding="utf-8") as sf:
+                    sky_data = json.load(sf)
+                stage1_fov = sky_data.get("fov") or {}
+                if stage1_fov.get("center_azimuth_deg") is not None:
+                    shift_deg = abs(angular_diff_signed(res["center_azimuth_deg"], float(stage1_fov["center_azimuth_deg"])))
+                    if shift_deg > 18.0:
+                        res["skyline_sector_warning"] = (
+                            f"Calibrated center_azimuth_deg ({res['center_azimuth_deg']} deg) shifted by > 18 deg "
+                            f"from Stage 1 horizon-skyline center ({stage1_fov['center_azimuth_deg']} deg); "
+                            "re-run horizon-skyline with --anchor to cover the full calibrated FOV."
+                        )
+
+                def _reproject_list(src_items, is_hp=False):
+                    reproj = []
+                    for it in src_items:
+                        b_val = it.get("bearing_deg", it.get("azimuth_deg"))
+                        if b_val is None:
+                            continue
+                        in_fov, delta_deg, x_frac = project_bearing_to_fov(
+                            float(b_val), res["center_azimuth_deg"], res["hfov_deg"], projection=res["projection"]
+                        )
+                        if abs(delta_deg) <= (res["hfov_deg"] / 2.0 + 10.0):
+                            upd = dict(it)
+                            upd["in_fov"] = in_fov
+                            upd["angle_from_center_deg"] = delta_deg
+                            upd["projected_x_fraction"] = x_frac
+                            reproj.append(_compact_skyline_item(upd, level=1, is_hp=is_hp))
+                    reproj.sort(key=lambda x: (0 if x.get("in_fov") else 1, abs(angular_diff_signed(x.get("bearing_deg", 0.0), res["center_azimuth_deg"]))))
+                    return reproj
+
+                rep_vis = _reproject_list(sky_data.get("visible_features_in_fov", []), is_hp=False)
+                vis_names_low = {str(v.get("name") or "").strip().lower() for v in rep_vis if v.get("name")}
+                rep_hp_all = _reproject_list(sky_data.get("dem_horizon_highpoints", []), is_hp=True)
+                rep_hp = [
+                    h for h in rep_hp_all
+                    if str(h.get("matched_named_feature") or "").strip().lower() not in vis_names_low
+                ] or rep_hp_all[:1]
+                rep_occ = _reproject_list(sky_data.get("occluded_features_in_fov", []), is_hp=False)
+
+                for v_cap, hp_cap, occ_cap in (
+                    (12, 8, 4),
+                    (9, 6, 3),
+                    (6, 4, 2),
+                    (5, 3, 2),
+                    (4, 3, 1),
+                    (4, 2, 1),
+                    (3, 2, 1),
+                    (2, 2, 1),
+                ):
+                    res["reprojected_visible_in_fov"] = rep_vis[:v_cap]
+                    res["reprojected_dem_highpoints"] = rep_hp[:hp_cap]
+                    res["reprojected_occluded_in_fov"] = rep_occ[:occ_cap]
+                    if len(format_compact_json(res)) <= 5000:
+                        break
+            except Exception as exc:
+                sys.stderr.write(f"Warning: could not reproject --skyline-json '{args.skyline_json}': {exc}\n")
         _emit_json(res, args.out_json)
 
     elif args.command == "admin-boundaries":
@@ -4726,6 +4920,21 @@ def main():
 
     elif args.command == "horizon-skyline":
         t0_sky = time.monotonic()
+        cal_anchors_info = None
+        if args.anchor:
+            try:
+                cal_info = calibrate_azimuth(
+                    args.hfov_deg or 54.4,
+                    anchors=args.anchor,
+                    projection=args.projection,
+                )
+                args.center_az = cal_info["center_azimuth_deg"]
+                args.hfov_deg = cal_info["hfov_deg"]
+                args.projection = cal_info["projection"]
+                cal_anchors_info = cal_info.get("anchors", [])
+            except ValueError as exc:
+                sys.stderr.write(f"{exc}\n")
+                sys.exit(1)
         topo_pool = None
         topo_fut = None
         if args.out_topo:
@@ -4746,6 +4955,10 @@ def main():
                 check_coords=args.check_coords,
                 image_width=args.image_width,
             )
+            if cal_anchors_info is not None:
+                if res.get("fov") is None:
+                    res["fov"] = {}
+                res["fov"]["anchors"] = cal_anchors_info
             if args.out_pano:
                 pano_info = render_synthetic_pano(
                     args.lat,

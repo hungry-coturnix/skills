@@ -71,12 +71,11 @@ are located in the directory `<date>/photos`.
 - **No Parent Photo Analysis**:
   - Do **not** view photos (`read_file`), run `extract_metadata.py` / `crop_photo.py` / `geo_tools.py`, run `Test-Path` checks, or perform independent geographic/flora verification in the main orchestrator agent.
   - Immediately delegate each photo to a `self` subagent running the `photo-analysis` skill, and let the user verify the subagent's output.
-- **Persist the Hike-Specific Subagent Prompt Template & Complete `--ref-elev-ft` Corridor Benchmarks to Disk**:
-  - At the start of Phase 3 (before spawning the first photo subagent), save your hike-specific subagent prompt template (with `<workspace>`, `<date>`, and pre-computed `--ref-elev-ft "Label:ElevFt"` flags filled in, plus a comment header summarizing the Parent 4-Step Lifecycle rules below) to `<workspace>/scratch/subagent_prompt_template.txt` via `write_file` (`Overwrite: true`).
+- **Persist the Hike-Specific Subagent Prompt Template Once at Phase 3 Start (`<= 12` Core `--ref-elev-ft` Benchmarks, Zero Per-Photo `edit_file` Churn)**:
+  - At Phase 3 start (before the first photo subagent), save your hike-specific prompt template (with `<workspace>`, `<date>`, and **`<= 12` core `--ref-elev-ft "Label:ElevFt"` benchmarks** covering the Trailhead/Start, High Point, and major named landmarks/summits in `post.md`, plus a header summarizing the 4-Step Lifecycle rules) to `<workspace>/scratch/subagent_prompt_template.txt` via `write_file` (`Overwrite: true`).
   - Never reuse a stale `subagent_prompt_template.txt` from an earlier session or skill version without refreshing it against the latest `SKILL.md`.
-  - Ensure the shared `--ref-elev-ft` list includes not only on-trail stops, lakes, and passes from `post.md`, but also all prominent corridor and distant cross-valley horizon summits mentioned in `post.md` or framing the route (verified via `search_web` or `geo_tools.py`, never from LLM memory) so sibling subagents use identical benchmark elevations across all photos.
-  - When `post.md` names a sequential chain of on-trail landmarks (such as sequential waterfalls, creek crossings, or viewpoints), include all named stops with verified elevations in `--ref-elev-ft`.
-  - Whenever a subagent's analysis or a user correction establishes the elevation of an on-trail landmark or recurring horizon peak not yet in `scratch/subagent_prompt_template.txt`, append `--ref-elev-ft "<Landmark>:<ElevFt>"` to `scratch/subagent_prompt_template.txt` before spawning subsequent subagents so all remaining photos share that exact benchmark.
+  - Because `geo_tools.py nearby-features` and `horizon-skyline` already return deterministic USGS/3DEP elevations from the shared `%TEMP%` cache, do **NOT** call `edit_file` on `scratch/subagent_prompt_template.txt` after each photo to append newly identified background peaks, unnamed DEM ridges, or single-photo camera viewpoints.
+  - Only edit `scratch/subagent_prompt_template.txt` during Phase 3 if a subagent's `benchmark_warnings` / `Discrepancy Note` or a **user correction** modifies an erroneous elevation in the existing benchmark list.
 - **Post-Compaction Recovery Rules**:
   - If context compaction occurs during Phase 3, immediately re-read **both** `<workspace>/scratch/subagent_prompt_template.txt` **AND** `C:\Users\Tilman\.gemini\config\skills\hiking-blog-post\SKILL.md` (lines 50–125) upon waking so your subagent prompts and Parent 4-Step Lifecycle rules never degrade.
 - **No Per-Photo `validate` Calls in Phase 3**:
@@ -100,7 +99,7 @@ Analyze the hiking photo `<workspace>/<date>/photos/<filename>` using the `photo
      Use `date_time_formatted` from `extract_metadata.py` verbatim for `- **Date & Time Taken**:` — never shift or add/subtract hours from the EXIF timestamp to match approximate start/end times in `post.md`.
    - View the photo (`read_file`) and run `geo_tools.py` (`sun-position`, `nearby-features`, and `horizon-skyline --out-pano "<workspace>/scratch/<photo_stem>_pano.png" --out-topo "<workspace>/scratch/<photo_stem>_topo.png" --topo-radius-km 2.0 --out-json "<workspace>/scratch/<photo_stem>_skyline.json"`).
    - Pass `--radius-km 40.0` to both `nearby-features` and `horizon-skyline` for broad cross-valley views, invoking each subcommand as a separate parallel `run_command` call (`BypassSandbox: true`).
-   - Run `crop_photo.py --grid` (`BypassSandbox: true`, after reading `extract_metadata.py`, batching `--box` crops for both distant horizon/midground landmarks and foreground/midground flora or fauna in one call) to establish the true physical camera orientation and visible features.
+   - Run ONE `crop_photo.py --grid` call (`BypassSandbox: true`, after reading `extract_metadata.py`): for stitched panoramas (`-Pano`), use `--all-slices 3 --grid` (adding `--box` in that same call only for tiny foreground flora/fauna); for single-frame photos, batch `--box` crops for horizon/midground landmarks and foreground flora/fauna in one call (omitting `--overview 2000` when `--box` crops span `x=0.0..1.0`).
    - If the photo shows only close-up ground/flora/fauna, downward water, or an enclosed forest canopy with no sky horizon or distant ridge profile visible, skip `horizon-skyline` and use `--radius-km 15.0` for `nearby-features` plus standalone `render-topo --radius-km 1.5 --out "<workspace>/scratch/<photo_stem>_topo.png"`.
    - Prefix ALL temporary files saved in `<workspace>/scratch/` with `<photo_stem>_`.
 3. Stage 2 (Narrative Cross-Check & Draft Placement):
@@ -124,7 +123,7 @@ For each photo `$N$` provided by the user, follow this exact 4-step lifecycle:
   ```
   - Never call `edit_file` on `<workspace>/<date>/catalog.md` during Phase 3 (and never run `edit_file` on `catalog.md` in parallel with `catalog_tools.py upsert`).
   - If `upsert` ever reports non-empty `formatting_issues` requiring an edit to `<workspace>/scratch/<photo_stem>_entry.md`, complete `edit_file` in its own turn **before** re-running `catalog_tools.py upsert` (never call `edit_file` on `<photo_stem>_entry.md` in parallel with `catalog_tools.py upsert`).
-  - If a subagent's `Discrepancy Note` reveals that an earlier `--ref-elev-ft` benchmark was erroneous and leaked into `<workspace>/scratch/<photo_stem>_entry.md`, update `<workspace>/scratch/<photo_stem>_entry.md` via `edit_file` (alongside `<date>/post.md` and `scratch/subagent_prompt_template.txt`) **before** running `catalog_tools.py upsert` so `catalog.md`, `scratch/<photo_stem>_entry.md`, and your displayed response stay 100% identical.
+  - If a subagent's `Discrepancy Note` reveals an earlier `--ref-elev-ft` benchmark was erroneous and leaked into `<workspace>/scratch/<photo_stem>_entry.md`, update `<workspace>/scratch/<photo_stem>_entry.md` via `edit_file` (alongside `<date>/post.md` and `scratch/subagent_prompt_template.txt`) **before** running `catalog_tools.py upsert` so `catalog.md`, `scratch/<photo_stem>_entry.md`, and your response stay identical.
   - Otherwise, do **not** read or edit `<workspace>/scratch/<photo_stem>_entry.md` from the parent agent, and do **not** run `catalog_tools.py validate` during Phase 3.
   - Because `catalog_tools.py upsert` returns `"normalized_entry"` in its `stdout` JSON, present that `"normalized_entry"` directly to the user **without** calling `read_file` on `scratch/<photo_stem>_entry.md` or performing any independent photo viewing, metadata extraction, or verification in the parent agent.
 - **Step C (User Corrections via `send_message` + Re-Upsert)**:
@@ -203,15 +202,10 @@ that were not yet covered in Phase 2.
    fit). Avoid duplicating facts already integrated in Phase 2.
 2. **Incorporate User-Selected Facts & Re-Validate**: Once the user selects
    which facts to include (or asks to incorporate all of them), weave them
-   seamlessly into `<date>/post.md` following all editorial constraints (dual
-   units, spaced en-dashes ` – `, no em-dashes, no subheadings). When editing
-   `<date>/post.md` in Phase 5 and Phase 6, always use `edit_file`'s multi-chunk
-   `Edits: [{"Target": "...", "Replacement": "..."}, ...]` parameter (2–4 targeted
-   chunks) targeting **only the specific sentences or paragraphs being modified** —
-   never pass a single giant `Target`/`Replacement` block spanning the entire
-   narrative body of `post.md`. Then re-run
-   `catalog_tools.py validate "<workspace>/<date>"` to confirm `"valid": true`
-   with zero formatting issues.
+   seamlessly into `<date>/post.md` using `edit_file`'s multi-chunk `Edits`
+   parameter on only the modified paragraphs/sentences per `## Editorial Constraints`,
+   then re-run `catalog_tools.py validate "<workspace>/<date>"` to confirm
+   `"valid": true` with zero formatting issues.
 
 ## Phase 6: Comprehensive Editorial Review
 
@@ -245,22 +239,17 @@ prose and `[CAPTION: ...]` blocks).
 3. **Apply Approved Refinements, Re-Validate & Clean Up `scratch/`**: Once the
    user indicates which refinements to apply, edit `<date>/post.md` (and
    `<date>/catalog.md` if any caption text is updated so the two stay in sync)
-   using `edit_file`'s multi-chunk `Edits: [{"Target": "...", "Replacement": "..."}, ...]`
-   parameter on only the modified sentences/paragraphs (never rewrite the entire
-   `post.md` with `write_file` or a single giant `Target`/`Replacement` block),
-   re-run `catalog_tools.py validate "<workspace>/<date>"` to confirm
-   `"valid": true` with zero formatting issues, and immediately clean up
-   `<workspace>/scratch/` (`Remove-Item "<workspace>/scratch/*" -Force`) per
-   `## Completion` before presenting your final sign-off.
+   using `edit_file`'s multi-chunk `Edits` parameter on only the modified
+   sentences/paragraphs per `## Editorial Constraints`, re-run
+   `catalog_tools.py validate "<workspace>/<date>"` to confirm `"valid": true`
+   with zero formatting issues, and immediately clean up `<workspace>/scratch/`
+   (`Remove-Item "<workspace>/scratch/*" -Force`) per `## Completion` before
+   presenting your final sign-off.
 
 ## Editorial Constraints
 
-- All elevation numbers specified in the blog post MUST be in both feet and
-converted meters, in the format “XXX ft / YYY m”. If the converted meters are
-missing, please add them.
-- All temperatures specified in the blog post MUST be in both Fahrenheit and
-Celsius degrees, in the format “XX°F / YY°C”. If the converted Celsius degrees
-are missing, please add them.
+- Format all elevations, temperatures, distances, and areas in plain-text slash-separated dual units (e.g., “8,450 ft / 2,576 m”, “65°F / 18°C”, “0.5 mi / 0.8 km”, “26 acres / 10.5 ha”) rather than single-unit or parenthetical conversions (“half mile (0.8 km)”).
+- Whenever editing `<date>/post.md` across Phase 2, Phase 4, Phase 5, or Phase 6, always use `edit_file`'s multi-chunk `Edits: [{"Target": "...", "Replacement": "..."}, ...]` parameter targeting only the individual paragraphs or sentences being modified — never pass a single giant `Target`/`Replacement` block spanning the entire narrative body of `post.md`.
 - Do not introduce any subheadings as you augment the initial blog post.
 - Do not use “—”, instead use “–” with a space before and after.
 - Do not deviate from the format set forth in the initial draft of each blog

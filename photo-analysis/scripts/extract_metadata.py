@@ -1198,10 +1198,11 @@ def main():
     elevation_str = f"{chosen_ft:,} ft / {chosen_m:,} m" if chosen_ft is not None else "[Not available]"
 
     elevation_deltas = {}
+    ed_sort_entries = []
     benchmark_warnings = {}
 
     if args.ref_elev_ft:
-        for ref_item in args.ref_elev_ft:
+        for ed_idx, ref_item in enumerate(args.ref_elev_ft):
             label = "reference"
             val_str = str(ref_item)
             if ":" in val_str:
@@ -1210,31 +1211,45 @@ def main():
             try:
                 ref_ft = float(val_str.replace(",", "").strip())
                 ref_ft_round = round(ref_ft)
-                if chosen_ft is not None:
-                    diff_ft = round(chosen_ft - ref_ft)
-                    diff_m = round(diff_ft * 0.3048)
-                    direction = "above" if diff_ft >= 0 else "below"
-                    elevation_deltas[f"{label} ({ref_ft_round:,} ft)"] = f"~{abs(diff_ft):,} ft / {abs(diff_m):,} m {direction}"
-
-                if nearby_for_benchmarks and label and label.lower() not in ("reference", "trailhead", "start", "end", "camp", "high point"):
-                    lbl_low = label.lower()
+                lbl_low = label.lower()
+                matched_feat = None
+                if nearby_for_benchmarks and label and lbl_low not in ("reference", "trailhead", "start", "end", "camp", "high point"):
                     matches = [
                         nf for nf in nearby_for_benchmarks
                         if str(nf.get("name") or "").strip().lower() == lbl_low and nf.get("elevation_ft") is not None
                     ]
                     matched_feat = min(matches, key=lambda nf: abs(float(nf["elevation_ft"]) - ref_ft_round)) if matches else None
-                    if matched_feat is not None:
-                        dem_ft = int(round(float(matched_feat["elevation_ft"])))
-                        dem_m = int(round(dem_ft * 0.3048))
-                        ftype = str(matched_feat.get("type") or "Feature")
-                        delta_vs_dem = ref_ft_round - dem_ft
-                        max_pos_diff = 250 if ftype in ("Summit", "Peak", "Pillar", "Cliff") else 150
-                        if delta_vs_dem < -30 or delta_vs_dem > max_pos_diff:
-                            benchmark_warnings[label] = (
-                                f"Benchmark '{label}:{ref_ft_round}' differs from local USGS/3DEP {ftype} "
-                                f"'{matched_feat['name']}' ({dem_ft:,} ft / {dem_m:,} m) by {delta_vs_dem:+d} ft; "
-                                f"use {dem_ft:,} ft / {dem_m:,} m and flag discrepancy in Suggested Draft Placement."
-                            )
+
+                if chosen_ft is not None:
+                    diff_ft = round(chosen_ft - ref_ft)
+                    diff_m = round(diff_ft * 0.3048)
+                    direction = "above" if diff_ft >= 0 else "below"
+                    loc_suffix = ""
+                    if matched_feat is not None and matched_feat.get("distance_mi") is not None and matched_feat.get("bearing_deg") is not None:
+                        loc_suffix = (
+                            f" ({matched_feat['distance_mi']} mi / {matched_feat['distance_km']} km "
+                            f"{matched_feat.get('cardinal', '')}, {matched_feat['bearing_deg']} deg)"
+                        )
+                    ed_key = f"{label} ({ref_ft_round:,} ft)"
+                    ed_val = f"~{abs(diff_ft):,} ft / {abs(diff_m):,} m {direction}{loc_suffix}"
+                    elevation_deltas[ed_key] = ed_val
+                    is_route_anchor = any(w in lbl_low for w in ("trailhead", "start", "end", "high point", "camp", "visitor"))
+                    dist_km_val = float(matched_feat["distance_km"]) if (matched_feat and matched_feat.get("distance_km") is not None) else 999.0
+                    tier = 0 if is_route_anchor else (1 if (dist_km_val <= 5.0 or (matched_feat is None and abs(diff_ft) <= 600)) else 2)
+                    ed_sort_entries.append(((tier, dist_km_val, abs(diff_ft), ed_idx), ed_idx, ed_key, ed_val))
+
+                if matched_feat is not None:
+                    dem_ft = int(round(float(matched_feat["elevation_ft"])))
+                    dem_m = int(round(dem_ft * 0.3048))
+                    ftype = str(matched_feat.get("type") or "Feature")
+                    delta_vs_dem = ref_ft_round - dem_ft
+                    max_pos_diff = 250 if ftype in ("Summit", "Peak", "Pillar", "Cliff") else 150
+                    if delta_vs_dem < -30 or delta_vs_dem > max_pos_diff:
+                        benchmark_warnings[label] = (
+                            f"Benchmark '{label}:{ref_ft_round}' differs from local USGS/3DEP {ftype} "
+                            f"'{matched_feat['name']}' ({dem_ft:,} ft / {dem_m:,} m) by {delta_vs_dem:+d} ft; "
+                            f"use {dem_ft:,} ft / {dem_m:,} m and flag discrepancy in Suggested Draft Placement."
+                        )
             except ValueError:
                 pass
 
@@ -1301,8 +1316,18 @@ def main():
     if benchmark_warnings:
         result["benchmark_warnings"] = benchmark_warnings
 
-    # Keep all dictionary schemas 100% consistent; if stdout exceeds 4,000 bytes, cap stop array length only
+    # Keep all dictionary schemas 100% consistent; if stdout exceeds 4,000 bytes,
+    # first cap elevation_deltas to <= 12 / <= 8 closest/anchor benchmarks before trimming hike stops
     out_str = format_compact_json(result)
+    if len(out_str.encode("utf-8")) > 4000 and len(ed_sort_entries) > 8:
+        ranked_ed = sorted(ed_sort_entries, key=lambda x: x[0])
+        for max_ed in (12, 8):
+            if len(ed_sort_entries) > max_ed:
+                kept_ed = sorted(ranked_ed[:max_ed], key=lambda x: x[1])
+                result["elevation_deltas"] = {k: v for _, _, k, v in kept_ed}
+                out_str = format_compact_json(result)
+                if len(out_str.encode("utf-8")) <= 4000:
+                    break
     if len(out_str.encode("utf-8")) > 4000:
         prev_fn = prev_photo.get("filename") if isinstance(prev_photo, dict) else None
         next_fn = next_photo.get("filename") if isinstance(next_photo, dict) else None

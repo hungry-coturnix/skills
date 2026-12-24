@@ -77,9 +77,34 @@ BACKTICK_MEASUREMENT_RE = re.compile(
     rf"`((?:Peak\s+)?[~<>+-]?\s*\d[\d,./]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,./]*)*\s*{_MEAS_UNITS}\b"
     rf"(?:\s*(?:/|to|and|[–-])\s*[~<>+-]?\s*\d[\d,./]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,./]*)*\s*{_MEAS_UNITS}\b)*)`"
 )
+PARTIAL_BACKTICK_MEASUREMENT_RE = re.compile(
+    rf"`([~<>+-]?\s*\d[\d,./]*(?:\s*(?:[–-]|to|and)\s*[~<>+-]?\s*\d[\d,./]*)*)`(?=\s*{_MEAS_UNITS}\b)"
+)
+INTERNAL_FOV_FLAG_PAREN_RE = re.compile(
+    r"\s*\(\s*`?in_fov\s*:\s*(?:true|false)`?\s*\)",
+    re.IGNORECASE,
+)
+INTERNAL_FOV_FLAG_INLINE_RE = re.compile(
+    r"`?\bin_fov\s*:\s*(true|false)\b`?",
+    re.IGNORECASE,
+)
+INTERNAL_FOV_KEY_VAL_RE = re.compile(
+    r"(?:`(?:center_azimuth_deg|bearing_deg|azimuth_deg|left_edge_deg|right_edge_deg|target_vertical_angle_deg|clearance_deg)\s*[:=≈]\s*([~<>+-]?\s*\d+(?:\.\d+)?)\s*(?:deg|degrees|°)?`(?:\s*(?:deg|degrees|°))?|"
+    r"\b(?:center_azimuth_deg|bearing_deg|azimuth_deg|left_edge_deg|right_edge_deg|target_vertical_angle_deg|clearance_deg)`?\s*[:=≈]\s*`?([~<>+-]?\s*\d+(?:\.\d+)?)\s*(?:deg|degrees|°)?`?(?:\s*(?:deg|degrees|°))?)",
+    re.IGNORECASE,
+)
+INTERNAL_LOS_KV_RE = re.compile(
+    r"`?\b(?:line_of_sight|visibility_class)\s*[:=]\s*\"?`?(VISIBLE|OCCLUDED|CLEARLY_VISIBLE|GRAZING_TIP_ONLY|CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING)\"?`?",
+    re.IGNORECASE,
+)
+INTERNAL_ENUM_TOKEN_RE = re.compile(
+    r"`?\b(GRAZING_TIP_ONLY|POINT_SUMMIT|EXTENDED_LANDFORM_CENTROID|CENTROID_OCCLUDED_BY_RIM_OR_FORESHORTENING)\b`?"
+)
 
 LEAKED_IMAGE_COORD_RE = re.compile(
-    r"\b(?:projected_x_fraction|observed_x_fraction|x_fraction|expected_x_px|projected_x_px)\b"
+    r"\b(?:projected_x_fraction|observed_x_fraction|x_fraction|expected_x_px|projected_x_px|"
+    r"in_fov|line_of_sight|visibility_class|clearance_deg|center_azimuth_deg|left_edge_deg|right_edge_deg|"
+    r"GRAZING_TIP_ONLY|POINT_SUMMIT|EXTENDED_LANDFORM_CENTROID)\b"
     r"|\b[xy]\s*[=≈]\s*[-+]?[01]\.\d+\b"
 )
 
@@ -244,6 +269,24 @@ def normalize_entry_block(raw_text: str) -> Tuple[str, str]:
     # and multi-elevation bold feature headers
     full_entry = re.sub(r"[ \t]*—[ \t]*", " – ", full_entry)
     full_entry = BACKTICK_MEASUREMENT_RE.sub(r"\1", full_entry)
+    full_entry = PARTIAL_BACKTICK_MEASUREMENT_RE.sub(r"\1", full_entry)
+    full_entry = INTERNAL_FOV_FLAG_PAREN_RE.sub("", full_entry)
+    full_entry = INTERNAL_FOV_FLAG_INLINE_RE.sub(
+        lambda m: "in frame" if m.group(1).lower() == "true" else "out of frame",
+        full_entry,
+    )
+    full_entry = INTERNAL_FOV_KEY_VAL_RE.sub(
+        lambda m: f"{(m.group(1) or m.group(2)).strip()} deg",
+        full_entry,
+    )
+    full_entry = INTERNAL_LOS_KV_RE.sub(
+        lambda m: m.group(1).lower().replace("_", " "),
+        full_entry,
+    )
+    full_entry = INTERNAL_ENUM_TOKEN_RE.sub(
+        lambda m: m.group(1).lower().replace("_", " "),
+        full_entry,
+    )
     full_entry = re.sub(r"(?<=\s)\*\*[ \t]+([^\n*]+?)\*\*", r"**\1**", full_entry)
     full_entry = re.sub(r"(?m)^([ \t]*)-(?=\*\*|[A-Za-z~\"'])", r"\1- ", full_entry)
     full_entry = CAPTION_TRAILING_PERIOD_DMS_RE.sub(r"\1. \2", full_entry)
@@ -474,9 +517,13 @@ _NEGATED_DISCREPANCY_RE = re.compile(
     re.IGNORECASE,
 )
 _DISCREPANCY_SIGNAL_RE = re.compile(
-    r"\b(?:discrepanc\w*|reconcil\w*|mismatch\w*|inaccura\w*|erroneous\w*|incorrect\w*|off\s+by\s+>?\s*[\d,]+|"
-    r"should\s+be\s+corrected|exceed(?:s|ing)?\s+the\s+[<>]?\s*[\d,]+\s*ft|"
-    r"(?:higher|lower)\s+than\s+the\s+(?:official|authoritative|USGS|3DEP)|hallucinat\w*|wrong\b|error\b)\b",
+    r"\b(?:discrepanc\w*|reconcil\w*|mismatch\w*|inaccura\w*|erroneous\w*|incorrect\w*|clarif(?:y|ication)\w*|"
+    r"off\s+by\s+>?\s*[\d,]+|should\s+be\s+corrected|exceed(?:s|ing)?\s+the\s+[<>]?\s*[\d,]+\s*ft|"
+    r"(?:higher|lower)\s+than\s+the\s+(?:official|authoritative|USGS|3DEP)|hallucinat\w*|wrong\b|error\b)\b|"
+    r"\bonly\s+(?:its|the)\s+(?:[^.]{0,45}?\s+)?(?:shoulder|flank|spur|ridge|slope|rim)\s+(?:enters|is\s+visible|appears)\b|"
+    r"\b(?:true\s+summit|summit\s+proper)\b[^.]{0,80}?\b(?:lies\s+(?:just\s+)?outside|is\s+(?:outside|out\s+of\s+frame|occluded|foreshortened))\b|"
+    r"\b(?:lies\s+(?:just\s+)?outside|is\s+outside)\s+the\s+(?:left|right|camera|photo)?\s*(?:frame|fov|field\s+of\s+view)\b|"
+    r"\bpost\.md`?(?:\s*\([^)]*\))?\s*(?:states|mentions|remarks|notes|describes)\b[^.]{0,180}?\b(?:outside\s+the\s+(?:left|right|camera)?\s*(?:frame|fov|field\s+of\s+view)|out\s+of\s+frame|in_fov\s*:\s*false|occluded|foreshortened|partially\s+screened)\b",
     re.IGNORECASE,
 )
 _NOTE_BLOCK_START_RE = re.compile(
@@ -633,8 +680,27 @@ def _compact_placement_summary(sec_lines: List[str]) -> str:
         _shorten_quote,
         non_note_text,
     )
+    non_note_text = re.sub(r"\*\*", "", non_note_text)
     non_note_text = re.sub(
-        r"^\s*[-*]\s*\*\*(?:Placement|Target\s+Section)\*\*\s*:\s*",
+        r"^\s*(?:[-*]\s*)?(?:(?:Placement|Target\s+Section|Recommended\s+(?:Section|Placement)|Primary\s+(?:Section|Placement))\s*:\s*)?"
+        r"(?:(?:Best\s+placed|Place|Insert)\s+(?:in|after|at|near)\s+)?"
+        r"(?:the\s+(?:end|middle|start|beginning)\s+of\s+)?"
+        r"(?:narrative\s+(?:prose\s+)?)?paragraph\s+(\d+)"
+        r"(?:\s*(?:,|\()\s*lines?\s+(\d+(?:[–-]\d+)?)(?:\s+of\s+`?post\.md`?)?\s*\)?)?"
+        r"(?:\s+of\s+`?post\.md`?)?"
+        r"(?:\s*[:,]\s*(?:>\s*)?|\s+)",
+        lambda m: f"P{m.group(1)} (L{m.group(2)}): " if m.group(2) else f"P{m.group(1)}: ",
+        non_note_text,
+        flags=re.IGNORECASE,
+    )
+    non_note_text = re.sub(
+        r"^(P\d+(?:\s*\(L[\d–-]+\))?:\s*)(?:(?:Place|Insert)\s+)?(?:(?:immediately|directly|right)\s+)?(?:after|following|illustrating|at\s+the\s+(?:end|close|start)\s+of)\s+(?:[^:\"'“”`]{0,55}?[:]\s*|(?:the\s+(?:sentence|clause|line|passage|quote|paragraph|opening\s+sentence)\s*)?(?=[*\"'“”`]))",
+        r"\1",
+        non_note_text,
+        flags=re.IGNORECASE,
+    )
+    non_note_text = re.sub(
+        r"^\s*(?:[-*]\s*)?(?:Placement|Target\s+Section|Recommended\s+(?:Section|Placement)|Primary\s+(?:Section|Placement))\s*:\s*",
         "",
         non_note_text,
         flags=re.IGNORECASE,
@@ -825,6 +891,8 @@ def _compact_features_for_stdout(feat: str, max_len: int = 110) -> str:
     if max_len <= 0 or not feat:
         return ""
     if len(feat) > max_len:
+        feat = re.sub(r"\s*\(\*[A-Z][a-z]+[^)]*\*\)", "", feat)
+    if len(feat) > max_len:
         return feat[: max_len - 3].rstrip() + "..."
     return feat
 
@@ -943,11 +1011,12 @@ def cmd_placements(args: argparse.Namespace) -> None:
     if not getattr(args, "json", False) and not getattr(args, "full", False):
         if len(stdout_str.encode("utf-8")) > 9000:
             for loc_cap, feat_cap, pl_cap, disc_cap in (
-                (45, 110, 115, 180),
-                (30, 80, 85, 150),
-                (20, 55, 65, 130),
-                (0, 40, 55, 120),
-                (0, 0, 48, 100),
+                (45, 110, 130, 180),
+                (32, 85, 110, 150),
+                (22, 60, 95, 135),
+                (0, 45, 95, 125),
+                (0, 0, 90, 110),
+                (0, 0, 65, 95),
             ):
                 compact_lines: List[str] = []
                 for it in items:
